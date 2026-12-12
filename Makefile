@@ -1,54 +1,61 @@
-CC = gcc
-CXX = g++
+# Native Windows build with MinGW-w64. Project .c files use C++17.
+SHELL := cmd.exe
+.SHELLFLAGS := /C
+SDL := vendor/SDL2-2.32.10/x86_64-w64-mingw32
+IMGUI := vendor/imgui
+CPPFLAGS := -Isrc -I$(IMGUI) -I$(IMGUI)/backends -I$(SDL)/include/SDL2 \
+            -D_WIN32_WINNT=0x0601 -DNOMINMAX -DWIN32_LEAN_AND_MEAN
+CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -MMD -MP
+LDLIBS := $(SDL)/lib/libSDL2.dll.a -lopengl32 -lgdi32 -limm32 -lshell32 \
+          -liphlpapi -lws2_32 -lcomdlg32 -ladvapi32 -luser32
+GUI := $(addprefix build/,imgui.o imgui_draw.o imgui_tables.o imgui_widgets.o \
+       imgui_impl_sdl2.o imgui_impl_opengl3.o)
+CORE := $(addprefix build/,model.o config.o ping.o proc.o session.o worker.o)
+APP := $(addprefix build/,app.o app_ui.o chart.o desktop.o)
+.PHONY: all clean run test smoke
+all: bin/ping_monitor.exe bin/SDL2.dll
 
-TARGET = bin\ping_monitor.exe
+bin/ping_monitor.exe: build/main.o $(APP) $(CORE) $(GUI) Makefile | bin
+	$(CXX) -mwindows -static -o $@ $(filter %.o,$^) $(LDLIBS)
 
-VENDOR_DIR = vendor
-SDL2_DIR = $(VENDOR_DIR)\SDL2-2.32.10\x86_64-w64-mingw32
-IMGUI_DIR = $(VENDOR_DIR)\imgui
+build/tests.exe: build/tests.o $(CORE) $(APP) $(GUI) Makefile | build
+	$(CXX) -static -o $@ $(filter %.o,$^) $(LDLIBS)
 
-IMGUI_SOURCES = \
-    $(IMGUI_DIR)\imgui.cpp \
-    $(IMGUI_DIR)\imgui_draw.cpp \
-    $(IMGUI_DIR)\imgui_tables.cpp \
-    $(IMGUI_DIR)\imgui_widgets.cpp \
-    $(IMGUI_DIR)\backends\imgui_impl_sdl2.cpp \
-    $(IMGUI_DIR)\backends\imgui_impl_opengl3.cpp
+test: build/tests.exe build/SDL2.dll
+	build\tests.exe
 
-SRC_DIR = src
-SRC = $(filter-out $(SRC_DIR)/icon_inject.c, $(wildcard $(SRC_DIR)/*.c))
+build/smoke.o: src/main.c tests/smoke.h Makefile | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DMONITOR_SMOKE_TEST -x c++ -c $< -o $@
 
-CFLAGS = -Wall -Wextra -O2 \
-    -I$(IMGUI_DIR) \
-    -I$(IMGUI_DIR)/backends \
-    -I$(SDL2_DIR)/include/SDL2 \
-    -I$(SRC_DIR)
+build/smoke.exe: build/smoke.o $(CORE) $(APP) $(GUI) Makefile | build
+	$(CXX) -static -o $@ $(filter %.o,$^) $(LDLIBS) -lpsapi
 
-CXXFLAGS = $(CFLAGS)
+smoke: build/smoke.exe build/SDL2.dll
+	build\smoke.exe
 
-LDFLAGS = -L$(SDL2_DIR)/lib \
-    -Wl,-subsystem,windows \
-    -lmingw32 -lSDL2main -lSDL2 \
-    -lopengl32 -lgdi32 -limm32 -lsetupapi -liphlpapi -lws2_32
+run: all
+	bin\ping_monitor.exe
 
-CPP = "C:\Program Files\mingw64\bin\cpp.exe"
-WINDRES = "C:\Program Files\mingw64\bin\windres.exe"
+build/SDL2.dll: $(SDL)/bin/SDL2.dll | build
+	copy /Y "$(subst /,\,$<)" "build\SDL2.dll"
 
-all: $(TARGET)
+bin/SDL2.dll: $(SDL)/bin/SDL2.dll | bin
+	copy /Y "$(subst /,\,$<)" "bin\SDL2.dll"
 
-$(TARGET): $(SRC) $(IMGUI_SOURCES) Makefile src\icon_data.h ico.png
-	@if not exist bin mkdir bin
-	@copy /Y $(SDL2_DIR)\bin\SDL2.dll bin\SDL2.dll >nul 2>&1
-	$(CXX) -o $@ $(SRC) $(IMGUI_SOURCES) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS)
+build bin:
+	if not exist $@ mkdir $@
 
-run: $(TARGET)
-	$(TARGET)
+build/%.o: src/%.c Makefile | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -x c++ -c $< -o $@
+
+vpath %.cpp src tests $(IMGUI) $(IMGUI)/backends
+build/%.o: %.cpp Makefile | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
 clean:
-	@if exist bin del /F /Q $(TARGET)
-	@if exist bin del /F /Q bin\SDL2.dll
-	@if exist app.res del /F /Q app.res
-	@if exist icon_inject.exe del /F /Q icon_inject.exe
-	@if exist bin rmdir /S /Q bin
+	if exist build\*.o del /Q build\*.o build\*.d
+	if exist build\tests.exe del /Q build\tests.exe
+	if exist build\smoke.exe del /Q build\smoke.exe
+	if exist bin\ping_monitor.exe del /Q bin\ping_monitor.exe
 
-.PHONY: all clean run
+-include $(wildcard build/*.d)

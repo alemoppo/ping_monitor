@@ -1,87 +1,95 @@
 #include "config.h"
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <windows.h>
 
-static char* trim(char* s) {
-    while (*s == ' ' || *s == '\t') s++;
-    size_t len = strlen(s);
-    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' || s[len - 1] == ' '))
-        s[--len] = '\0';
-    return s;
+void AppConfig::validate() {
+    target_count = std::clamp(target_count,1,MAX_TARGETS);
+    max_points = std::clamp(max_points,5,MAX_POINTS);
+    rolling_avg = std::clamp(rolling_avg,1,MAX_GROUP);
+    warning = std::clamp(warning,1,59999);
+    critical = std::clamp(critical,warning+1,60000);
+    y_limit = std::clamp(y_limit,0,60000);
+    seconds = std::clamp(seconds,0,86400);
+    alert_after = std::clamp(alert_after,1,100);
+    for (auto& t : targets)
+        t.interval = std::isfinite(t.interval) ? std::clamp(t.interval,0.1f,3600.f) : .5f;
 }
 
-void config_load(AppConfig* cfg) {
-    memset(cfg, 0, sizeof(AppConfig));
-    cfg->target_count = 1;
-    cfg->max_points = 30;
-    cfg->rolling_avg = 4;
-    cfg->dark_mode = 1;
-    cfg->use_mean = 0;
-    cfg->targets[0].interval = 0.5f;
-    cfg->targets[0].use_icmp = 1;
+static std::string trim(std::string s) {
+    auto begin = s.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos) return {};
+    return s.substr(begin, s.find_last_not_of(" \t\r\n")-begin+1);
+}
 
-    FILE* f = fopen(CONFIG_FILE, "r");
-    if (!f) return;
-
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        char* eq = strchr(line, '=');
-        if (!eq) continue;
-        *eq = '\0';
-        char* key = trim(line);
-        char* val = trim(eq + 1);
-
-        if (strcmp(key, "target_count") == 0) {
-            int n = atoi(val);
-            if (n >= 1 && n <= MAX_TARGETS) cfg->target_count = n;
-        } else if (strncmp(key, "ip", 2) == 0) {
-            int idx = atoi(key + 2);
-            if (idx >= 0 && idx < MAX_TARGETS) {
-                strncpy(cfg->targets[idx].ip, val, 127);
-                cfg->targets[idx].ip[127] = '\0';
-            }
-        } else if (strncmp(key, "interval", 8) == 0) {
-            int idx = atoi(key + 8);
-            if (idx >= 0 && idx < MAX_TARGETS) {
-                cfg->targets[idx].interval = (float)atof(val);
-                if (cfg->targets[idx].interval <= 0.0f) cfg->targets[idx].interval = 0.5f;
-            }
-        } else if (strncmp(key, "use_icmp", 8) == 0) {
-            int idx = atoi(key + 8);
-            if (idx >= 0 && idx < MAX_TARGETS) {
-                cfg->targets[idx].use_icmp = atoi(val) != 0;
-            }
-        } else if (strcmp(key, "max_points") == 0) {
-            cfg->max_points = atoi(val);
-            if (cfg->max_points < 5) cfg->max_points = 30;
-            if (cfg->max_points > 512) cfg->max_points = 512;
-        } else if (strcmp(key, "rolling_avg") == 0) {
-            cfg->rolling_avg = atoi(val);
-            if (cfg->rolling_avg < 1) cfg->rolling_avg = 4;
-        } else if (strcmp(key, "dark_mode") == 0) {
-            cfg->dark_mode = atoi(val);
-            if (cfg->dark_mode != 0 && cfg->dark_mode != 1) cfg->dark_mode = 1;
-        } else if (strcmp(key, "use_mean") == 0) {
-            cfg->use_mean = atoi(val) != 0;
+AppConfig config_load(const std::filesystem::path& file) {
+    AppConfig c;
+    std::ifstream in(file);
+    std::string line;
+    while (std::getline(in,line)) {
+        auto sep = line.find('=');
+        if (sep == std::string::npos) continue;
+        auto k = trim(line.substr(0,sep)), v = trim(line.substr(sep+1));
+        int n = int(strtol(v.c_str(),nullptr,10));
+        if (k == "target_count") c.target_count = n;
+        else if (k == "max_points") c.max_points = n;
+        else if (k == "rolling_avg") c.rolling_avg = n;
+        else if (k == "dark_mode") c.dark_mode = n != 0;
+        else if (k == "use_mean") c.use_mean = n != 0;
+        else if (k == "warning") c.warning = n;
+        else if (k == "critical") c.critical = n;
+        else if (k == "seconds") c.seconds = n;
+        else if (k == "y_limit") c.y_limit = n;
+        else if (k == "alert_after") c.alert_after = n;
+        else if (k == "boxes") c.boxes = n != 0;
+        else if (k == "tray") c.tray = n != 0;
+        else if (k == "alerts") c.alerts = n != 0;
+        else if (k == "record") c.record = n != 0;
+        else if (k == "auto_start") c.auto_start = n != 0;
+        else if (k == "low_power") c.low_power = n != 0;
+        else for (int i=0; i<MAX_TARGETS; ++i) {
+            auto suffix = std::to_string(i);
+            auto& t = c.targets[i];
+            if (k == "ip"+suffix) snprintf(t.ip,sizeof t.ip,"%s",v.c_str());
+            if (k == "label"+suffix) snprintf(t.label,sizeof t.label,"%s",v.c_str());
+            if (k == "interval"+suffix) t.interval = strtof(v.c_str(),nullptr);
+            if (k == "use_icmp"+suffix) t.use_icmp = n != 0;
+            if (k == "visible"+suffix) t.visible = n != 0;
         }
     }
-    fclose(f);
+    c.validate();
+    return c;
 }
 
-void config_save(const AppConfig* cfg) {
-    FILE* f = fopen(CONFIG_FILE, "w");
-    if (!f) return;
-
-    fprintf(f, "target_count=%d\n", cfg->target_count);
-    for (int i = 0; i < cfg->target_count; i++) {
-        fprintf(f, "ip%d=%s\n", i, cfg->targets[i].ip);
-        fprintf(f, "interval%d=%.1f\n", i, cfg->targets[i].interval);
-        fprintf(f, "use_icmp%d=%d\n", i, cfg->targets[i].use_icmp);
+bool config_save(const AppConfig& c, const std::filesystem::path& file) {
+    auto temp = file;
+    temp += ".tmp";
+    std::ofstream out(temp);
+    for (int i=0;i<c.target_count;++i) {
+        auto& t = c.targets[i];
+        out << "ip" << i << '=' << t.ip << '\n'
+            << "label" << i << '=' << t.label << '\n'
+            << "interval" << i << '=' << t.interval << '\n'
+            << "use_icmp" << i << '=' << t.use_icmp << '\n'
+            << "visible" << i << '=' << t.visible << '\n';
     }
-    fprintf(f, "max_points=%d\n", cfg->max_points);
-    fprintf(f, "rolling_avg=%d\n", cfg->rolling_avg);
-    fprintf(f, "dark_mode=%d\n", cfg->dark_mode);
-    fprintf(f, "use_mean=%d\n", cfg->use_mean);
-    fclose(f);
+    out << "target_count=" << c.target_count << '\n'
+        << "max_points=" << c.max_points << '\n'
+        << "rolling_avg=" << c.rolling_avg << '\n'
+        << "dark_mode=" << c.dark_mode << '\n'
+        << "use_mean=" << c.use_mean << '\n'
+        << "warning=" << c.warning << '\n'
+        << "critical=" << c.critical << '\n'
+        << "seconds=" << c.seconds << '\n'
+        << "y_limit=" << c.y_limit << '\n'
+        << "alert_after=" << c.alert_after << '\n'
+        << "boxes=" << c.boxes << '\n'
+        << "tray=" << c.tray << '\n'
+        << "alerts=" << c.alerts << '\n'
+        << "record=" << c.record << '\n'
+        << "auto_start=" << c.auto_start << '\n'
+        << "low_power=" << c.low_power << '\n';
+    out.close();
+    return out && MoveFileExW(temp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING);
 }

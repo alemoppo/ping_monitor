@@ -17,3 +17,5 @@ bin/SDL2.dll
 # Generated from ico.png (recreate with python + Pillow)
 app.ico
 app_icon.h
+build/
+sessions/

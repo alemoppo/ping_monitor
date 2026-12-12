@@ -1,446 +1,205 @@
 #include "app.h"
 #include "proc.h"
-#include <stdio.h>
-#include <string.h>
-#include <time.h>
+#include <algorithm>
+#include <cstring>
 
-typedef struct {
-    App* app;
-    int index;
-} ThreadCtx;
-
-static int ping_thread_func(void* data) {
-    ThreadCtx* ctx = (ThreadCtx*)data;
-    App* app = ctx->app;
-    int idx = ctx->index;
-    PingTarget* t = &app->targets[idx];
-    SDL_free(ctx);
-
-    char ip[128];
-    float interval;
-
-    while (1) {
-        SDL_LockMutex(app->mutex);
-        if (t->pending_stop) {
-            t->pending_stop = 0;
-            t->running = 0;
-            SDL_UnlockMutex(app->mutex);
-            return 0;
-        }
-        memcpy(ip, t->ip, sizeof(ip));
-        interval = t->interval;
-        int rolling_avg = app->rolling_avg;
-        SDL_UnlockMutex(app->mutex);
-
-        double ms = 0;
-        int ret;
-        if (t->use_icmp)
-            ret = do_ping_icmp(ip, &ms);
-        else
-            ret = do_ping_legacy(ip, &ms);
-
-        SDL_LockMutex(app->mutex);
-        if (t->pending_stop) {
-            SDL_UnlockMutex(app->mutex);
-            return 0;
-        }
-
-        if (t->raw_count < MAX_RAW_PINGS) {
-            t->raw_pings[t->raw_count++] = (ret == 0) ? ms : -1.0;
-        }
-
-        if (ret == 0) {
-            t->valid_count++;
-            if (t->has_stats) {
-                if (ms < t->stats_min) t->stats_min = ms;
-                if (ms > t->stats_max) t->stats_max = ms;
-                t->stats_avg = (t->stats_avg * (t->valid_count - 1) + ms) / t->valid_count;
-            } else {
-                t->stats_min = ms;
-                t->stats_max = ms;
-                t->stats_avg = ms;
-                t->has_stats = 1;
-            }
-        } else if (ret == -1) {
-            t->lost_count++;
-        }
-
-        if (t->raw_count >= rolling_avg) {
-            double sum = 0;
-            int count = 0;
-            double raw_buf[MAX_RAW_PINGS];
-            int raw_buf_count = 0;
-
-            for (int i = 0; i < rolling_avg; i++) {
-                double v = t->raw_pings[i];
-                raw_buf[raw_buf_count++] = v;
-                if (v > 0) { sum += v; count++; }
-            }
-
-            double avg = (count > 0) ? sum / count : -1.0;
-
-            time_t now = time(NULL);
-            struct tm* tm_info = localtime(&now);
-            char ts[16];
-            strftime(ts, sizeof(ts), "%H:%M:%S", tm_info);
-
-            chart_add_point(&app->chart, idx, avg, raw_buf, raw_buf_count, ts);
-
-            t->raw_count -= rolling_avg;
-            memmove(t->raw_pings, t->raw_pings + rolling_avg, t->raw_count * sizeof(double));
-        }
-        SDL_UnlockMutex(app->mutex);
-
-        SDL_Delay((Uint32)(interval * 1000.0f));
-    }
-    return 0;
+App::App(const AppConfig& config) : cfg(config) {
+    cfg.validate();
+    for (auto& row : rows) row = std::make_unique<Row>();
 }
-
-static void start_target(App* app, int idx) {
-    PingTarget* t = &app->targets[idx];
-    if (t->running) return;
-
-    int points_before = 0;
-    for (int i = 0; i < app->chart.count; i++) {
-        int pi = (app->chart.head + i) % app->chart.max_points;
-        if (app->chart.points[pi].target_index == idx) points_before++;
-    }
-
-    t->pending_stop = 0;
-    t->raw_count = 0;
-    t->valid_count = 0;
-    t->has_stats = 0;
-    t->lost_count = 0;
-    t->stats_avg = 0; t->stats_min = 0; t->stats_max = 0;
-    t->running = 1;
-
-    if (points_before > 0 && app->chart.max_points > 0) {
-        int max = app->chart.max_points < MAX_POINTS ? app->chart.max_points : MAX_POINTS;
-        ChartPoint* temp = (ChartPoint*)SDL_malloc(sizeof(ChartPoint) * max);
-        if (temp) {
-            int write = 0;
-            for (int i = 0; i < app->chart.count; i++) {
-                int pi = (app->chart.head + i) % app->chart.max_points;
-                if (app->chart.points[pi].target_index != idx) {
-                    temp[write++] = app->chart.points[pi];
-                }
-            }
-            app->chart.head = 0;
-            app->chart.count = write;
-            memcpy(app->chart.points, temp, sizeof(ChartPoint) * write);
-            SDL_free(temp);
-        }
-    }
-
-    ThreadCtx* ctx = (ThreadCtx*)SDL_malloc(sizeof(ThreadCtx));
-    ctx->app = app;
-    ctx->index = idx;
-    t->thread = SDL_CreateThread(ping_thread_func, "ping_thread", ctx);
+App::~App() {
+    shutdown();
+    if (wake) CloseHandle(wake);
 }
-
-static void stop_target(App* app, int idx) {
-    PingTarget* t = &app->targets[idx];
-    if (!t->running) return;
-    SDL_LockMutex(app->mutex);
-    t->pending_stop = 1;
-    SDL_UnlockMutex(app->mutex);
-    SDL_WaitThread(t->thread, NULL);
-    t->thread = NULL;
-    t->running = 0;
+bool App::busy() const {
+    for (auto& r : rows) if (r->worker) return true;
+    return false;
 }
-
-static void start_or_resolve_target(App* app, int idx) {
-    PingTarget* t = &app->targets[idx];
-    if (t->running) return;
-
-    if (is_valid_ip(t->ip)) {
-        start_target(app, idx);
+void App::shutdown() {
+    for (int i=0;i<cfg.target_count;++i) stop(i);
+    while (busy()) {
+        WaitForSingleObject(wake,100);
+        update();
+    }
+}
+void App::save() {
+    if (dirty && !config_save(cfg)) message = "Salvataggio delle preferenze non riuscito";
+    dirty = false;
+}
+void App::pause() {
+    if (view.paused) { view.live(); return; }
+    view.paused = true;
+    for (int i=0;i<cfg.target_count;++i) view.frozen[i] = rows[i]->history.points;
+}
+void App::record(int i) {
+    auto& r = *rows[i];
+    if (!r.log.close()) message = "Errore durante la chiusura del CSV";
+    if (cfg.record && !r.log.open("sessions",r.source,i)) {
+        r.log.close();
+        message = "Creazione del CSV non riuscita";
+    }
+}
+void App::start(int i) {
+    auto& t = cfg.targets[i];
+    auto& r = *rows[i];
+    if (r.worker) return;
+    if (!valid_host(t.ip)) { message = "Inserisci un indirizzo IP o un hostname valido"; return; }
+    try {
+        r.worker = std::make_unique<Worker>(t,wake);
+    } catch (const std::exception& e) {
+        message = e.what();
         return;
     }
-
-    char ips[PROC_MAX_IPS][PROC_IP_LEN];
-    int n = 0;
-    resolve_process_ips(t->ip, ips, &n);
-
-    if (n > 0) {
-        int original_count = app->target_count;
-        memcpy(t->ip, ips[0], PROC_IP_LEN);
-        for (int k = 1; k < n; k++) {
-            if (app->target_count >= MAX_TARGETS) break;
-            app_add_target(app);
-            int ni = app->target_count - 1;
-            memcpy(app->targets[ni].ip, ips[k], PROC_IP_LEN);
-            app->targets[ni].use_icmp = t->use_icmp;
+    r.source = t.ip;
+    r.endpoint.clear();
+    r.replay = false;
+    r.history = History{};
+    r.stopping = r.removing = r.down_alert = r.slow_alert = false;
+    record(i);
+    view.live();
+}
+void App::resolve(int i) {
+    auto& t = cfg.targets[i];
+    if (rows[i]->worker) return;
+    if (!t.ip[0] || is_valid_ip(t.ip)) { start(i); return; }
+    char ips[PROC_MAX_IPS][PROC_IP_LEN]{};
+    int count = 0;
+    int match = resolve_process_ips(t.ip,ips,&count);
+    size_t len = strlen(t.ip);
+    if (match < 0 && (len<4 || _stricmp(t.ip+len-4,".exe")!=0)) { start(i); return; }
+    if (!count) {
+        message = match<0 ? "Processo non trovato" :
+            "Nessun peer TCP IPv4 attivo. Per UDP inserisci l'IP remoto manualmente.";
+        return;
+    }
+    TargetConfig original = t;
+    for (int k=0;k<count;++k) {
+        if (k && cfg.target_count==MAX_TARGETS) {
+            message = "Raggiunto il limite di quattro destinazioni";
+            break;
         }
-        app->config_dirty = 1;
-        start_target(app, idx);
-        for (int k = original_count; k < app->target_count; k++) {
-            start_target(app, k);
-        }
+        if (k) add();
+        int slot = k ? cfg.target_count-1 : i;
+        auto& dst = cfg.targets[slot];
+        dst = original;
+        strcpy(dst.ip,ips[k]);
+        start(slot);
+    }
+    dirty = true;
+}
+void App::stop(int i) {
+    auto& r = *rows[i];
+    if (!r.worker) return;
+    r.stopping = true;
+    r.worker->stop();
+}
+void App::reset(int i) {
+    auto& r = *rows[i];
+    if (r.worker) {
+        r.worker->reset();
+        record(i);
     } else {
-        t->use_icmp = 0;
-        app->config_dirty = 1;
-        start_target(app, idx);
+        r.source.clear();
+        r.replay = false;
     }
+    r.endpoint.clear();
+    r.history = History{};
+    r.down_alert = r.slow_alert = false;
+    view.live();
 }
-
-void app_init(App* app, const AppConfig* cfg) {
-    memset(app, 0, sizeof(App));
-    app->target_count = cfg->target_count;
-    app->max_points = cfg->max_points;
-    app->rolling_avg = cfg->rolling_avg;
-    app->dark_mode = cfg->dark_mode;
-    app->use_mean = cfg->use_mean;
-    app->config_dirty = 0;
-    app->mutex = SDL_CreateMutex();
-
-    chart_init(&app->chart, app->max_points);
-
-    for (int i = 0; i < app->target_count; i++) {
-        PingTarget* t = &app->targets[i];
-        strncpy(t->ip, cfg->targets[i].ip[0] ? cfg->targets[i].ip : (i == 0 ? "8.8.8.8" : "1.1.1.1"), 127);
-        t->ip[127] = '\0';
-        t->interval = cfg->targets[i].interval > 0 ? cfg->targets[i].interval : 0.5f;
-        t->use_icmp = cfg->targets[i].use_icmp;
+void App::remove(int i) {
+    if (cfg.target_count<=1) return;
+    if (rows[i]->worker) {
+        rows[i]->removing = true;
+        stop(i);
+        return;
     }
+    // Workers own their configuration. Only unique_ptrs move between UI rows.
+    for (int j=i;j<cfg.target_count-1;++j) {
+        cfg.targets[j] = cfg.targets[j+1];
+        rows[j] = std::move(rows[j+1]);
+    }
+    rows[--cfg.target_count] = std::make_unique<Row>();
+    selected = std::clamp(selected-(selected>i),0,cfg.target_count-1);
+    view.live();
+    dirty = true;
 }
-
-void app_shutdown(App* app) {
-    for (int i = 0; i < app->target_count; i++) {
-        PingTarget* t = &app->targets[i];
-        if (t->thread) {
-            SDL_LockMutex(app->mutex);
-            t->pending_stop = 1;
-            SDL_UnlockMutex(app->mutex);
-            SDL_WaitThread(t->thread, NULL);
-            t->thread = NULL;
-        }
-    }
-    if (app->mutex) {
-        SDL_DestroyMutex(app->mutex);
-        app->mutex = NULL;
-    }
+void App::add() {
+    if (cfg.target_count>=MAX_TARGETS) return;
+    auto& t = cfg.targets[cfg.target_count++];
+    t = TargetConfig{};
+    strcpy(t.ip,"1.1.1.1");
+    dirty = true;
 }
-
-void app_toggle_theme(App* app) {
-    app->dark_mode = !app->dark_mode;
-    app->config_dirty = 1;
+void App::set_profile() {
+    if (busy()) return;
+    char gateway[PROC_IP_LEN]{};
+    if (!default_gateway(gateway)) { message = "Gateway IPv4 non disponibile"; return; }
+    auto custom = cfg.targets[cfg.target_count-1];
+    cfg.target_count = 3;
+    const char* hosts[] = {gateway,"8.8.8.8","1.1.1.1"};
+    const char* names[] = {"Gateway","Google DNS","Cloudflare"};
+    for (int i=0;i<3;++i) {
+        cfg.targets[i] = TargetConfig{};
+        strcpy(cfg.targets[i].ip,hosts[i]);
+        strcpy(cfg.targets[i].label,names[i]);
+    }
+    if (custom.ip[0] && std::none_of(hosts,hosts+3,[&](auto ip){return !strcmp(ip,custom.ip);}))
+        cfg.targets[cfg.target_count++] = custom;
+    for (auto& row : rows) row = std::make_unique<Row>();
+    view.live();
+    selected = 0;
+    dirty = true;
 }
-
-void app_add_target(App* app) {
-    if (app->target_count >= MAX_TARGETS) return;
-    int idx = app->target_count;
-    PingTarget* t = &app->targets[idx];
-    memset(t, 0, sizeof(PingTarget));
-    strncpy(t->ip, "1.1.1.1", 127);
-    t->interval = 0.5f;
-    t->use_icmp = 1;
-    app->target_count++;
-    app->config_dirty = 1;
-}
-
-void app_remove_target(App* app, int idx) {
-    if (app->target_count <= 1 || idx < 0 || idx >= app->target_count) return;
-
-    if (app->targets[idx].running) {
-        stop_target(app, idx);
-    }
-
-    int points_before = 0;
-    for (int i = 0; i < app->chart.count; i++) {
-        int pi = (app->chart.head + i) % app->chart.max_points;
-        if (app->chart.points[pi].target_index == idx) points_before++;
-    }
-
-    for (int i = idx; i < app->target_count - 1; i++) {
-        memcpy(&app->targets[i], &app->targets[i + 1], sizeof(PingTarget));
-    }
-    memset(&app->targets[app->target_count - 1], 0, sizeof(PingTarget));
-    app->target_count--;
-
-    if (points_before > 0 && app->chart.max_points > 0) {
-        int max = app->chart.max_points < MAX_POINTS ? app->chart.max_points : MAX_POINTS;
-        ChartPoint* temp = (ChartPoint*)SDL_malloc(sizeof(ChartPoint) * max);
-        if (temp) {
-            int write = 0;
-            for (int i = 0; i < app->chart.count; i++) {
-                int pi = (app->chart.head + i) % app->chart.max_points;
-                int ti = app->chart.points[pi].target_index;
-                if (ti == idx) continue;
-                if (ti > idx) app->chart.points[pi].target_index--;
-                temp[write++] = app->chart.points[pi];
+bool App::update() {
+    bool changed = false;
+    for (int i=0;i<cfg.target_count;++i) {
+        auto& r = *rows[i];
+        if (!r.worker) continue;
+        // Observe completion before draining, so the final queue cannot be missed.
+        bool done = r.worker->done();
+        r.worker->take(batch);
+        for (auto& result : batch) {
+            auto s = result.sample;
+            r.endpoint = result.endpoint;
+            r.history.add(s,cfg.rolling_avg,cfg.max_points,false);
+            const auto& st = r.history.stats;
+            if (r.log.active() && !r.log.write(s,r.endpoint,st)) {
+                r.log.close();
+                message = "Scrittura CSV interrotta. Verifica spazio e permessi.";
             }
-            app->chart.head = 0;
-            app->chart.count = write;
-            memcpy(app->chart.points, temp, sizeof(ChartPoint) * write);
-            SDL_free(temp);
-        }
-    }
-    app->config_dirty = 1;
-}
-
-void app_render(App* app) {
-    ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImGui::GetMainViewport()->Size, ImGuiCond_Always);
-
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
-                             ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse |
-                             ImGuiWindowFlags_NoBackground;
-
-    ImGui::Begin("Ping Monitor", NULL, flags);
-
-    float gap = 14.0f;
-    float theme_btn_w = 30.0f;
-
-    const char* theme_label = app->dark_mode ? "D" : "L";
-    if (ImGui::Button(theme_label, ImVec2(theme_btn_w, 0))) app_toggle_theme(app);
-    ImGui::SameLine(0, gap);
-
-    ImGui::Text("Media su N ping:");
-    ImGui::SameLine(0, gap);
-    ImGui::SetNextItemWidth(50.0f);
-    if (ImGui::InputInt("##rolling_avg", &app->rolling_avg, 0, 0)) {
-        if (app->rolling_avg < 1) app->rolling_avg = 1;
-        app->config_dirty = 1;
-    }
-
-    ImGui::SameLine(0, gap);
-    ImGui::Text("Max campioni:");
-    ImGui::SameLine(0, gap);
-    ImGui::SetNextItemWidth(50.0f);
-    if (ImGui::InputInt("##max_points", &app->max_points, 0, 0)) {
-        if (app->max_points < 5) app->max_points = 5;
-        if (app->max_points > 512) app->max_points = 512;
-        app->chart.max_points = app->max_points;
-        app->config_dirty = 1;
-    }
-
-    ImGui::SameLine(0, gap);
-    bool use_mean_val = (app->use_mean != 0);
-    if (ImGui::Checkbox("Media##use_mean", &use_mean_val)) {
-        app->use_mean = use_mean_val ? 1 : 0;
-        app->config_dirty = 1;
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Se attivo usa la media, altrimenti la mediana");
-
-    ImGui::Separator();
-
-    float item_w = 140.0f;
-    float btn_w = 80.0f;
-
-    for (int i = 0; i < app->target_count; i++) {
-        PingTarget* t = &app->targets[i];
-        char id_buf[32];
-
-        ImGui::PushID(i);
-
-        snprintf(id_buf, sizeof(id_buf), "##ip%d", i);
-        ImGui::SetNextItemWidth(item_w);
-        ImGui::InputText(id_buf, t->ip, sizeof(t->ip), 0);
-        if (ImGui::IsItemDeactivatedAfterEdit()) app->config_dirty = 1;
-        ImGui::SameLine(0, 4.0f);
-
-        bool icmp_val = (t->use_icmp != 0);
-        snprintf(id_buf, sizeof(id_buf), "ICMP##icmp%d", i);
-        if (ImGui::Checkbox(id_buf, &icmp_val)) {
-            t->use_icmp = icmp_val ? 1 : 0;
-            app->config_dirty = 1;
-        }
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("ICMP API (piu veloce) / Processo ping.exe (compatibile)");
-        ImGui::SameLine(0, gap);
-
-        snprintf(id_buf, sizeof(id_buf), "##int%d", i);
-        ImGui::SetNextItemWidth(80.0f);
-        ImGui::InputFloat(id_buf, &t->interval, 0.1f, 0.5f, "%.1f");
-        if (t->interval < 0.1f) t->interval = 0.1f;
-        if (ImGui::IsItemDeactivatedAfterEdit()) app->config_dirty = 1;
-        ImGui::SameLine(0, gap);
-
-        if (t->running) {
-            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(200, 50, 50, 255));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(220, 70, 70, 255));
-            if (ImGui::Button("Stop", ImVec2(btn_w, 0))) stop_target(app, i);
-            ImGui::PopStyleColor(2);
-        } else {
-            if (ImGui::Button("Go", ImVec2(btn_w, 0))) start_or_resolve_target(app, i);
-        }
-        ImGui::SameLine(0, gap);
-
-        if (ImGui::Button("Reset", ImVec2(btn_w, 0))) {
-            SDL_LockMutex(app->mutex);
-
-            int max = app->chart.max_points < MAX_POINTS ? app->chart.max_points : MAX_POINTS;
-            ChartPoint* temp = (ChartPoint*)SDL_malloc(sizeof(ChartPoint) * max);
-            if (temp && app->chart.max_points > 0) {
-                int write = 0;
-                for (int j = 0; j < app->chart.count; j++) {
-                    int pj = (app->chart.head + j) % app->chart.max_points;
-                    if (app->chart.points[pj].target_index != i) {
-                        temp[write++] = app->chart.points[pj];
-                    }
-                }
-                app->chart.head = 0;
-                app->chart.count = write;
-                memcpy(app->chart.points, temp, sizeof(ChartPoint) * write);
-                SDL_free(temp);
+            if (!cfg.alerts) continue;
+            std::string alert;
+            if (st.streak>=cfg.alert_after && !r.down_alert) {
+                alert = "Nessuna risposta";
+                r.down_alert = true;
+            } else if (s.ok() && r.down_alert) {
+                alert = "Connessione ripristinata";
+                r.down_alert = false;
+            } else if (s.ok() && s.ms>=cfg.critical && !r.slow_alert) {
+                alert = "Latenza elevata ("+std::to_string(s.ms)+" ms)";
+                r.slow_alert = true;
             }
-
-            t->raw_count = 0;
-            t->valid_count = 0; t->has_stats = 0; t->lost_count = 0;
-            t->stats_avg = 0; t->stats_min = 0; t->stats_max = 0;
-
-            SDL_UnlockMutex(app->mutex);
+            if (s.ok() && s.ms<cfg.warning) r.slow_alert = false;
+            if (!alert.empty()) desktop.notify(r.source+" - "+alert);
         }
-        ImGui::SameLine(0, gap);
-
-        if (app->target_count > 1) {
-            if (ImGui::Button("X", ImVec2(24.0f, 0))) app_remove_target(app, i);
+        if (!batch.empty()) {
+            r.history.update_recent();
+            changed = true;
         }
-
-        ImGui::PopID();
-    }
-
-    if (app->target_count < MAX_TARGETS) {
-        if (ImGui::Button("+")) app_add_target(app);
-    }
-
-    ImGui::Separator();
-
-    float chart_h = ImGui::GetWindowHeight() - ImGui::GetCursorPosY() - 20.0f;
-    if (chart_h < 80) chart_h = 80;
-
-    const char* target_ips[MAX_TARGETS];
-    TargetStats target_stats[MAX_TARGETS];
-    for (int t = 0; t < app->target_count; t++) {
-        target_ips[t] = app->targets[t].ip;
-        target_stats[t].avg = app->targets[t].stats_avg;
-        target_stats[t].min = app->targets[t].stats_min;
-        target_stats[t].max = app->targets[t].stats_max;
-        target_stats[t].lost = app->targets[t].lost_count;
-        target_stats[t].total = app->targets[t].valid_count + app->targets[t].lost_count;
-        target_stats[t].active = app->targets[t].has_stats;
-    }
-
-    ImVec2 chart_size = ImVec2(ImGui::GetContentRegionAvail().x, chart_h);
-    chart_render(&app->chart, app->target_count, target_ips, target_stats, chart_size, app->dark_mode, app->use_mean);
-
-    ImGui::End();
-
-    if (app->config_dirty) {
-        AppConfig cfg;
-        cfg.target_count = app->target_count;
-        for (int i = 0; i < app->target_count; i++) {
-            strncpy(cfg.targets[i].ip, app->targets[i].ip, 127);
-            cfg.targets[i].ip[127] = '\0';
-            cfg.targets[i].interval = app->targets[i].interval;
-            cfg.targets[i].use_icmp = app->targets[i].use_icmp;
+        if (done) {
+            changed = true;
+            r.worker.reset();
+            r.stopping = false;
+            r.history.flush(cfg.max_points);
+            if (!r.log.close()) message = "Chiusura CSV non riuscita";
+            if (r.removing) {
+                r.removing = false;
+                int count = cfg.target_count;
+                remove(i);
+                if (cfg.target_count<count) --i;
+            }
         }
-        cfg.max_points = app->max_points;
-        cfg.rolling_avg = app->rolling_avg;
-        cfg.dark_mode = app->dark_mode;
-        config_save(&cfg);
-        app->config_dirty = 0;
     }
+    return changed;
 }

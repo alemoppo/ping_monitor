@@ -1,33 +1,22 @@
-#ifndef CONFIG_H
-#define CONFIG_H
+#pragma once
+#include "model.h"
+#include <filesystem>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-#define CONFIG_FILE "ping_monitor.ini"
-#define MAX_TARGETS 4
-
-typedef struct {
-    char ip[128];
-    float interval;
-    int use_icmp;
-} TargetConfig;
-
-typedef struct {
+struct TargetConfig {
+    char ip[128] = "8.8.8.8";
+    char label[48] = "";
+    float interval = 0.5f;
+    bool use_icmp = true;
+    bool visible = true;
+};
+struct AppConfig {
     TargetConfig targets[MAX_TARGETS];
-    int target_count;
-    int max_points;
-    int rolling_avg;
-    int dark_mode;
-    int use_mean;
-} AppConfig;
-
-void config_load(AppConfig* cfg);
-void config_save(const AppConfig* cfg);
-
-#ifdef __cplusplus
-}
-#endif
-
-#endif /* CONFIG_H */
+    int target_count = 1, max_points = 30, rolling_avg = 4;
+    int warning = 100, critical = 300, y_limit = 0, seconds = 0, alert_after = 3;
+    bool dark_mode = true, use_mean = false, boxes = true;
+    bool tray = false, alerts = false, record = false, auto_start = false;
+    bool low_power = false;
+    void validate();
+};
+AppConfig config_load(const std::filesystem::path& file = "ping_monitor.ini");
+bool config_save(const AppConfig& cfg, const std::filesystem::path& file = "ping_monitor.ini");

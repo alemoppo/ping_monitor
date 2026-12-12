@@ -1,6 +1,3 @@
-#define WIN32_LEAN_AND_MEAN
-#define _WIN32_WINNT 0x0601
-
 #include "proc.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -10,18 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 
-static int winsock_ready = 0;
-
-static void ensure_winsock(void) {
-    if (winsock_ready) return;
-    WSADATA data;
-    if (WSAStartup(MAKEWORD(2, 2), &data) == 0)
-        winsock_ready = 1;
-}
-
 int is_valid_ip(const char* s) {
     if (!s || !s[0]) return 0;
-    ensure_winsock();
 
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
@@ -38,8 +25,7 @@ static int add_unique(char ips[PROC_MAX_IPS][PROC_IP_LEN], int* count, const cha
     for (int i = 0; i < *count; i++) {
         if (strcmp(ips[i], ip) == 0) return 0;
     }
-    strncpy(ips[*count], ip, PROC_IP_LEN - 1);
-    ips[*count][PROC_IP_LEN - 1] = '\0';
+    snprintf(ips[*count],PROC_IP_LEN,"%s",ip);
     (*count)++;
     return 1;
 }
@@ -90,7 +76,7 @@ int resolve_process_ips(const char* process_name, char ips[PROC_MAX_IPS][PROC_IP
     }
     CloseHandle(snap);
 
-    if (npid == 0) return 0;
+    if (npid == 0) return -1;
 
     char found[PROC_MAX_IPS][PROC_IP_LEN];
     int nfound = 0;
@@ -102,7 +88,7 @@ int resolve_process_ips(const char* process_name, char ips[PROC_MAX_IPS][PROC_IP
             if (GetExtendedTcpTable(tbl, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
                 for (DWORD i = 0; i < tbl->dwNumEntries; i++) {
                     MIB_TCPROW_OWNER_PID* r = &tbl->table[i];
-                    if (!is_useful_ipv4(r->dwRemoteAddr)) continue;
+                    if (r->dwState != MIB_TCP_STATE_ESTAB || !is_useful_ipv4(r->dwRemoteAddr)) continue;
                     int match = 0;
                     for (int k = 0; k < npid; k++) {
                         if (r->dwOwningPid == pids[k]) { match = 1; break; }
@@ -117,30 +103,17 @@ int resolve_process_ips(const char* process_name, char ips[PROC_MAX_IPS][PROC_IP
         }
     }
 
-    size = 0;
-    if (GetExtendedUdpTable(NULL, &size, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0) == ERROR_INSUFFICIENT_BUFFER && size > 0) {
-        MIB_UDPTABLE_OWNER_PID* tbl = (MIB_UDPTABLE_OWNER_PID*)malloc(size);
-        if (tbl) {
-            if (GetExtendedUdpTable(tbl, &size, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0) == NO_ERROR) {
-                for (DWORD i = 0; i < tbl->dwNumEntries; i++) {
-                    MIB_UDPROW_OWNER_PID* r = &tbl->table[i];
-                    if (!is_useful_ipv4(r->dwLocalAddr)) continue;
-                    int match = 0;
-                    for (int k = 0; k < npid; k++) {
-                        if (r->dwOwningPid == pids[k]) { match = 1; break; }
-                    }
-                    if (!match) continue;
-                    char buf[PROC_IP_LEN];
-                    addr_to_str(r->dwLocalAddr, buf, sizeof(buf));
-                    if (buf[0]) add_unique(found, &nfound, buf);
-                }
-            }
-            free(tbl);
-        }
-    }
-
+    // The Windows UDP owner table only contains local bindings.
     for (int i = 0; i < nfound; i++)
         memcpy(ips[i], found[i], PROC_IP_LEN);
     *count = nfound;
     return nfound;
+}
+
+int default_gateway(char ip[PROC_IP_LEN]) {
+    MIB_IPFORWARDROW route{};
+    if (GetBestRoute(inet_addr("8.8.8.8"),0,&route) != NO_ERROR || !route.dwForwardNextHop)
+        return 0;
+    addr_to_str(route.dwForwardNextHop, ip, PROC_IP_LEN);
+    return ip[0] != 0;
 }

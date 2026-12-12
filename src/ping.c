@@ -1,113 +1,133 @@
 #include "ping.h"
-#include <windows.h>
-#include <ipexport.h>
+#include <iphlpapi.h>
 #include <icmpapi.h>
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 
-static IPAddr parse_ip(const char* ip) {
-    unsigned int a, b, c, d;
-    if (sscanf(ip, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return 0;
-    if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
-    return (IPAddr)((a << 24) | (b << 16) | (c << 8) | d);
+bool valid_host(const std::string& s) {
+    if (s.empty() || s.size() >= 128 || s[0]=='-' || s[0]=='.') return false;
+    return s.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-._:%") == std::string::npos;
 }
 
-int do_ping_icmp(const char* ip, double* ms_out) {
-    IPAddr ip_addr = parse_ip(ip);
-    if (ip_addr == 0) return -1;
-
-    HANDLE hIcmp = IcmpCreateFile();
-    if (hIcmp == INVALID_HANDLE_VALUE) return -1;
-
-    union {
-        ICMP_ECHO_REPLY reply;
-        char raw[sizeof(ICMP_ECHO_REPLY) + 8];
-    } buf;
-    memset(&buf, 0, sizeof(buf));
-
-    DWORD dwRetVal = IcmpSendEcho(hIcmp, ip_addr, NULL, 0, NULL,
-                                   &buf, sizeof(buf), 3000);
-
-    IcmpCloseHandle(hIcmp);
-
-    if (dwRetVal == 0) return -1;
-    if (buf.reply.Status != IP_SUCCESS) return -1;
-
-    *ms_out = (double)buf.reply.RoundTripTime;
-    return 0;
-}
-
-int do_ping_legacy(const char* ip, double* ms_out) {
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd), "ping -n 1 -w 3000 %s", ip);
-
-    HANDLE hRead, hWrite;
-    SECURITY_ATTRIBUTES sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-
-    if (!CreatePipe(&hRead, &hWrite, &sa, 0))
-        return -1;
-
-    if (!SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0)) {
-        CloseHandle(hRead);
-        CloseHandle(hWrite);
-        return -1;
+bool resolve_host(const char* host, sockaddr_storage& dest) {
+    dest = {};
+    if (!valid_host(host)) return false;
+    addrinfo hints{}, *list = nullptr;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host,nullptr,&hints,&list)) return false;
+    for (auto p=list;p;p=p->ai_next) {
+        if ((p->ai_family == AF_INET || p->ai_family == AF_INET6) && p->ai_addrlen <= sizeof dest) {
+            memcpy(&dest,p->ai_addr,p->ai_addrlen);
+            if (p->ai_family == AF_INET) break;
+        }
     }
+    freeaddrinfo(list);
+    return dest.ss_family != AF_UNSPEC;
+}
 
-    STARTUPINFOA si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
+Sample parse_legacy(const std::string& text) {
+    for (auto token : {"time=", "time<", "durata=", "durata<"}) {
+        size_t pos = text.find(token);
+        if (pos == std::string::npos) continue;
+        const char* value = text.c_str()+pos+strlen(token);
+        char* end = nullptr;
+        long ms = strtol(value,&end,10);
+        if (value == end || ms < 0 || ms > 60000) break;
+        while (*end == ' ') ++end;
+        if (strncmp(end,"ms",2)) break;
+        return {0, strchr(token,'<') ? 0 : int(ms), Status::Ok};
+    }
+    if (text.find("Richiesta scaduta") != std::string::npos || text.find("Request timed out") != std::string::npos)
+        return {0,0,Status::Timeout};
+    if (text.find("unreachable") != std::string::npos || text.find("non raggiungibile") != std::string::npos)
+        return {0,0,Status::Unreachable};
+    return {0,0,Status::Parse};
+}
+
+static Sample legacy(const std::string& ip, HANDLE stop) {
+    const Sample error{0,0,Status::Local};
+    char path[MAX_PATH], cmd[512];
+    UINT len = GetSystemDirectoryA(path,MAX_PATH);
+    if (!len || len >= MAX_PATH-10) return error;
+    strcat(path,"\\ping.exe");
+    snprintf(cmd,sizeof cmd,"ping.exe -n 1 -w 3000 %s",ip.c_str());
+    SECURITY_ATTRIBUTES sa{sizeof sa,nullptr,TRUE};
+    HANDLE read,write;
+    if (!CreatePipe(&read,&write,&sa,0)) return error;
+    STARTUPINFOA si{};
+    si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = hWrite;
-    si.hStdError = hWrite;
-
-    PROCESS_INFORMATION pi;
-    memset(&pi, 0, sizeof(pi));
-
-    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        CloseHandle(hRead);
-        CloseHandle(hWrite);
-        return -1;
-    }
-
-    CloseHandle(hWrite);
-
-    char buf[4096];
-    memset(buf, 0, sizeof(buf));
-    DWORD totalRead = 0;
-    while (totalRead < sizeof(buf) - 1) {
-        DWORD bytesRead;
-        if (!ReadFile(hRead, buf + totalRead, sizeof(buf) - 1 - totalRead, &bytesRead, NULL))
-            break;
-        if (bytesRead == 0) break;
-        totalRead += bytesRead;
-    }
-    CloseHandle(hRead);
-    WaitForSingleObject(pi.hProcess, 5000);
-    CloseHandle(pi.hProcess);
+    si.hStdOutput = si.hStdError = write;
+    PROCESS_INFORMATION pi{};
+    bool started = SetHandleInformation(read,HANDLE_FLAG_INHERIT,0) &&
+        CreateProcessA(path,cmd,nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi);
+    CloseHandle(write);
+    if (!started) { CloseHandle(read); return error; }
+    HANDLE wait[] = {stop,pi.hProcess};
+    Sample result = error;
+    if (WaitForMultipleObjects(2,wait,FALSE,5000) == WAIT_OBJECT_0+1) {
+        char buf[4096];
+        DWORD available = 0, bytes = 0;
+        if (PeekNamedPipe(read,nullptr,0,nullptr,&available,nullptr) && available &&
+            ReadFile(read,buf,std::min<DWORD>(sizeof buf,available),&bytes,nullptr))
+            result = parse_legacy(std::string(buf,bytes));
+    } else TerminateProcess(pi.hProcess,1);
     CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(read);
+    return result;
+}
 
-    if (strstr(buf, "Richiesta scaduta") || strstr(buf, "Request timed out"))
-        return -1;
+Probe::~Probe() {
+    if (icmp != INVALID_HANDLE_VALUE) IcmpCloseHandle(icmp);
+}
+std::string Probe::endpoint() const {
+    char ip[NI_MAXHOST]{};
+    if (!address.ss_family || getnameinfo(reinterpret_cast<const sockaddr*>(&address),
+            address.ss_family==AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6),
+            ip,sizeof ip,nullptr,0,NI_NUMERICHOST)) return {};
+    return ip;
+}
 
-    char* t = strstr(buf, "time=");
-    if (!t) t = strstr(buf, "time<");
-    if (!t) t = strstr(buf, "durata=");
-    if (!t) t = strstr(buf, "durata<");
-    if (!t) return -1;
-
-    char* sep = strchr(t, '=');
-    if (!sep) sep = strchr(t, '<');
-    if (!sep) return -1;
-    sep++;
-    while (*sep == ' ') sep++;
-    double val = atof(sep);
-    if (val > 0) {
-        *ms_out = val;
-        return 0;
+Sample Probe::send(const char* host, bool native, HANDLE stop) {
+    if (GetTickCount64() >= refresh_at) {
+        bool ok = resolve_host(host,address);
+        refresh_at = GetTickCount64() + (ok ? 60000 : 5000);
     }
-    return -1;
+    if (!address.ss_family) return {0,0,Status::Dns};
+    if (WaitForSingleObject(stop,0)!=WAIT_TIMEOUT) return {0,0,Status::Local};
+    if (!native) return legacy(endpoint(),stop);
+    if (family != address.ss_family || icmp == INVALID_HANDLE_VALUE) {
+        if (icmp != INVALID_HANDLE_VALUE) IcmpCloseHandle(icmp);
+        family = address.ss_family;
+        icmp = family == AF_INET ? IcmpCreateFile() : Icmp6CreateFile();
+    }
+    if (icmp == INVALID_HANDLE_VALUE) return {0,0,Status::Local};
+    alignas(ICMP_ECHO_REPLY) unsigned char buf[256]{};
+    char payload[16] = "Ping Monitor";
+    DWORD status, rtt;
+    if (family == AF_INET) {
+        auto ip = reinterpret_cast<sockaddr_in*>(&address)->sin_addr.s_addr;
+        auto reply = reinterpret_cast<ICMP_ECHO_REPLY*>(buf);
+        DWORD count = IcmpSendEcho(icmp,ip,payload,sizeof payload,nullptr,buf,sizeof buf,3000);
+        status = count ? reply->Status : GetLastError();
+        rtt = reply->RoundTripTime;
+    } else {
+        sockaddr_in6 src{};
+        src.sin6_family = AF_INET6;
+        auto dst = reinterpret_cast<sockaddr_in6*>(&address);
+        auto reply = reinterpret_cast<ICMPV6_ECHO_REPLY*>(buf);
+        DWORD count = Icmp6SendEcho2(icmp,nullptr,nullptr,nullptr,&src,dst,payload,sizeof payload,
+                                     nullptr,buf,sizeof buf,3000);
+        status = count ? reply->Status : GetLastError();
+        rtt = reply->RoundTripTime;
+    }
+    if (status == IP_SUCCESS) return {0,int(rtt),Status::Ok};
+    if (status == IP_REQ_TIMED_OUT || status == ERROR_TIMEOUT) return {0,0,Status::Timeout};
+    if ((status>=IP_DEST_NET_UNREACHABLE && status<=IP_DEST_PORT_UNREACHABLE) ||
+        status==IP_TTL_EXPIRED_TRANSIT || status==IP_BAD_ROUTE)
+        return {0,0,Status::Unreachable};
+    return {0,0,Status::Local};
 }

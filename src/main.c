@@ -1,162 +1,153 @@
-#include <SDL.h>
+#define SDL_MAIN_HANDLED
+#include "app.h"
 #include <SDL_opengl.h>
-#include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
-#include "app.h"
-#include "config.h"
 #include "icon_data.h"
-#include <stdio.h>
-
-#include <stdlib.h>
-
-#ifdef _WIN32
-#include <windows.h>
+#include <algorithm>
+#include <cstdio>
+#ifdef MONITOR_SMOKE_TEST
+#include "../tests/smoke.h"
 #endif
 
-int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
-
-    AppConfig cfg;
-    config_load(&cfg);
-
-    if (SDL_Init(SDL_INIT_VIDEO) < 0) {
-        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
-        return 1;
+static void theme(bool dark) {
+    if (dark) ImGui::StyleColorsDark();
+    else ImGui::StyleColorsLight();
+    auto& style = ImGui::GetStyle();
+    style.FrameRounding = 4;
+    style.PopupRounding = 6;
+    style.WindowPadding = {14,14};
+    style.FramePadding = {8,5};
+    style.ItemSpacing = {8,6};
+    if (dark) {
+        style.Colors[ImGuiCol_WindowBg] = {.075f,.10f,.15f,1};
+        style.Colors[ImGuiCol_Button] = {.14f,.25f,.37f,1};
+        style.Colors[ImGuiCol_FrameBg] = {.12f,.18f,.25f,1};
+        style.Colors[ImGuiCol_CheckMark] = {.26f,.84f,.72f,1};
     }
+}
 
-    const char* glsl_version = "#version 130";
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-
-    SDL_Window* window = SDL_CreateWindow(
-        "Ping Monitor",
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        1200, 900,
-        SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
-    );
-    if (!window) {
-        fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
-        SDL_Quit();
-        return 1;
+static void run(SDL_Window* window,App& app) {
+    app.desktop.init(window);
+    bool dark = app.cfg.dark_mode;
+    theme(dark);
+    if (app.cfg.auto_start) {
+        int n = app.cfg.target_count;
+        for (int i=0;i<n;++i) app.resolve(i);
     }
-
-    SDL_Surface* icon = SDL_CreateRGBSurfaceFrom((void*)icon_pixels,
-        ICON_WIDTH, ICON_HEIGHT, 32, ICON_WIDTH * 4,
-        0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000);
-    if (icon) {
-        SDL_SetWindowIcon(window, icon);
-        SDL_FreeSurface(icon);
-    }
-
-    SDL_GLContext gl_context = SDL_GL_CreateContext(window);
-    SDL_GL_MakeCurrent(window, gl_context);
-    SDL_GL_SetSwapInterval(1);
-
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    io.FontGlobalScale = 1.0f;
-
-    if (cfg.dark_mode) {
-        ImGui::StyleColorsDark();
-    } else {
-        ImGui::StyleColorsLight();
-    }
-
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 0.0f;
-    style.ChildRounding = 0.0f;
-    style.FrameRounding = 0.0f;
-    style.GrabRounding = 0.0f;
-    style.PopupRounding = 0.0f;
-    style.TabRounding = 0.0f;
-    style.WindowPadding = ImVec2(10, 10);
-    style.FramePadding = ImVec2(6, 4);
-    style.ItemSpacing = ImVec2(8, 4);
-
-    ImGui_ImplSDL2_InitForOpenGL(window, gl_context);
-    ImGui_ImplOpenGL3_Init(glsl_version);
-
-    ImVec4 clear_color = cfg.dark_mode
-        ? ImVec4(0.15f, 0.15f, 0.18f, 1.0f)
-        : ImVec4(0.85f, 0.85f, 0.88f, 1.0f);
-
-    App* app = (App*)calloc(1, sizeof(App));
-    if (!app) {
-        fprintf(stderr, "Failed to allocate memory\n");
-        SDL_Quit();
-        return 1;
-    }
-    app_init(app, &cfg);
-    app->window = window;
-
-    int prev_dark = app->dark_mode;
-    int quit = 0;
+    bool quit = false, draw = true;
+    Uint64 next = 0, save_at = 0;
+    int extra = 2;
     while (!quit) {
-        SDL_Event event;
-        while (SDL_PollEvent(&event)) {
-            ImGui_ImplSDL2_ProcessEvent(&event);
-            if (event.type == SDL_QUIT) quit = 1;
-            if (event.type == SDL_WINDOWEVENT &&
-                event.window.event == SDL_WINDOWEVENT_CLOSE &&
-                event.window.windowID == SDL_GetWindowID(window))
-                quit = 1;
-        }
-
-        if (app->dark_mode != prev_dark) {
-            if (app->dark_mode) {
-                ImGui::StyleColorsDark();
-                clear_color = ImVec4(0.15f, 0.15f, 0.18f, 1.0f);
-            } else {
-                ImGui::StyleColorsLight();
-                clear_color = ImVec4(0.85f, 0.85f, 0.88f, 1.0f);
+#ifdef MONITOR_SMOKE_TEST
+        if (smoke_step(window,app)) break;
+#endif
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            ImGui_ImplSDL2_ProcessEvent(&e);
+            if (e.type == SDL_QUIT || (e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_CLOSE))
+                quit = true;
+            if (e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_MINIMIZED && app.cfg.tray)
+                app.desktop.hide();
+            if (e.type!=SDL_SYSWMEVENT) {
+                draw = true;
+                extra = 2; // ImGui may defer the release event or a tooltip to a later frame.
             }
-            style = ImGui::GetStyle();
-            style.WindowRounding = 0.0f;
-            style.ChildRounding = 0.0f;
-            style.FrameRounding = 0.0f;
-            style.GrabRounding = 0.0f;
-            style.PopupRounding = 0.0f;
-            style.TabRounding = 0.0f;
-            style.WindowPadding = ImVec2(10, 10);
-            style.FramePadding = ImVec2(6, 4);
-            style.ItemSpacing = ImVec2(8, 4);
-            prev_dark = app->dark_mode;
         }
-
-        glViewport(0, 0, (int)io.DisplaySize.x, (int)io.DisplaySize.y);
-        glClearColor(clear_color.x * clear_color.w, clear_color.y * clear_color.w,
-                     clear_color.z * clear_color.w, clear_color.w);
-        glClear(GL_COLOR_BUFFER_BIT);
-
-        ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplSDL2_NewFrame();
-        ImGui::NewFrame();
-
-        app_render(app);
-
-        ImGui::Render();
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        SDL_GL_SwapWindow(window);
+        if (quit) break;
+        bool new_data = app.update();
+        Uint64 now = SDL_GetTicks64();
+        // A short grace period combines near-simultaneous replies into one redraw.
+        // Input can still wake the window at the normal interactive frame rate.
+        if (new_data && !draw && !extra)
+            next = std::max(next,now+(app.cfg.low_power ? 200 : 32));
+        draw |= new_data;
+        bool hidden = SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED);
+        if (app.dirty && !save_at) save_at = now+500;
+        if (save_at && now>=save_at) { app.save(); save_at=0; draw=true; }
+        if (!hidden && (draw || extra) && now>=next) {
+            if (dark!=app.cfg.dark_mode) { dark = app.cfg.dark_mode; theme(dark); }
+            ImGui_ImplOpenGL3_NewFrame();
+            ImGui_ImplSDL2_NewFrame();
+            ImGui::NewFrame();
+            app.render();
+            app.desktop.sync(app.cfg.tray || app.cfg.alerts);
+            ImGui::Render();
+            int w,h;
+            SDL_GL_GetDrawableSize(window,&w,&h);
+            glViewport(0,0,w,h);
+            glClear(GL_COLOR_BUFFER_BIT);
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+#ifdef MONITOR_SMOKE_TEST
+            smoke_frame(w,h);
+#endif
+            SDL_GL_SwapWindow(window);
+            draw = false;
+            if (extra) --extra;
+            if (ImGui::IsAnyItemActive() && ImGui::IsMouseDown(0)) extra = 2;
+            next = now + (app.cfg.low_power ? 67 : 16);
+            continue;
+        }
+        // Wake on native input or a worker result, even if the window is hidden.
+        DWORD timeout = 1000;
+        if (!hidden && (draw || extra)) timeout = DWORD(next>now ? next-now : 0);
+        if (save_at) timeout = std::min(timeout,DWORD(save_at>now ? save_at-now : 0));
+        MsgWaitForMultipleObjectsEx(1,&app.wake,timeout,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
     }
+    SDL_HideWindow(window);
+    app.shutdown();
+    app.save();
+}
 
-    app_shutdown(app);
-
-    free(app);
-
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplSDL2_Shutdown();
+int main() {
+    SDL_SetMainReady();
+    WSADATA data{};
+    if (WSAStartup(MAKEWORD(2,2),&data)) return 1;
+    if (SDL_Init(SDL_INIT_VIDEO)<0) { WSACleanup(); return 1; }
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER,1);
+    auto window = SDL_CreateWindow("Ping Monitor",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,
+        1200,820,SDL_WINDOW_OPENGL|SDL_WINDOW_RESIZABLE|SDL_WINDOW_ALLOW_HIGHDPI);
+    auto gl = window ? SDL_GL_CreateContext(window) : nullptr;
+    if (!gl) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Ping Monitor",SDL_GetError(),window);
+        if (window) SDL_DestroyWindow(window);
+        SDL_Quit();
+        WSACleanup();
+        return 1;
+    }
+    SDL_SetWindowMinimumSize(window,900,560);
+    auto icon = SDL_CreateRGBSurfaceFrom((void*)icon_pixels,ICON_WIDTH,ICON_HEIGHT,32,ICON_WIDTH*4,
+        0x000000ff,0x0000ff00,0x00ff0000,0xff000000);
+    if (icon) { SDL_SetWindowIcon(window,icon); SDL_FreeSurface(icon); }
+    SDL_GL_SetSwapInterval(1);
+    ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    char windows[MAX_PATH]{};
+    if (GetWindowsDirectoryA(windows,MAX_PATH)) {
+        std::string font = std::string(windows)+"\\Fonts\\segoeui.ttf";
+        if (GetFileAttributesA(font.c_str())!=INVALID_FILE_ATTRIBUTES)
+            ImGui::GetIO().Fonts->AddFontFromFileTTF(font.c_str(),16.f);
+    }
+    bool sdl = ImGui_ImplSDL2_InitForOpenGL(window,gl);
+    bool renderer = sdl && ImGui_ImplOpenGL3_Init("#version 130");
+    int result = 1;
+    if (renderer) {
+#ifdef MONITOR_SMOKE_TEST
+        App app(smoke_config());
+#else
+        App app(config_load());
+#endif
+        if (app.wake) { run(window,app); result=0; }
+        ImGui_ImplOpenGL3_Shutdown();
+    }
+    if (sdl) ImGui_ImplSDL2_Shutdown();
     ImGui::DestroyContext();
-
-    SDL_GL_DeleteContext(gl_context);
+    SDL_GL_DeleteContext(gl);
     SDL_DestroyWindow(window);
     SDL_Quit();
-
-    return 0;
+    WSACleanup();
+    return result;
 }

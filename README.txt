@@ -1,150 +1,133 @@
-==============================================================================
-                          PING MONITOR - C / SDL2 / ImGui
-==============================================================================
-DESCRIPTION
------------
-Ping Monitor is a desktop application for real-time network latency monitoring.
-It replicates the functionality of the original ping.py script but written in
-C with SDL2 + Dear ImGui.
-Features:
-  - Continuous ping to configurable IP addresses (up to 4 targets)
-  - Real-time chart with boxplot for each data point
-  - Colored dots and segments: trace color (<100ms), orange (100-300ms), red (>300ms)
-  - Timeout detection (red X marker)
-  - Configurable rolling average over N pings
-  - Switch between mean and median for dots and segments
-  - Global statistics: max, avg, min, lost packets, percentage
-  - Per-visible-point statistics next to each IP in the legend
-  - Configurable max chart points
-  - Configurable ping interval
-  - Reset statistics
-  - Per-target toggle between native ICMP API and ping.exe process
-  - Process name resolution: type e.g. "hearthstone.exe" instead of an IP
-    and it will auto-fill the IPs of the process's open TCP/UDP connections
-  - Dark/Light theme toggle
-  - Resizable window
-  - Very low memory footprint (~10-20 MB)
-FILE STRUCTURE
---------------
-PingMonitor/
-  Makefile
-  README.txt
-  ico.png
-  src/
-    main.c          - Entry point, SDL2 + ImGui initialization
-    app.c           - Application logic and UI
-    app.h
-    chart.c         - Chart rendering with ImDrawList
-    chart.h
-    ping.c          - Ping logic (Windows ICMP API + ping.exe fallback)
-    ping.h
-    proc.c          - Process name resolution (open TCP/UDP connection IPs)
-    proc.h
-    config.c        - INI config file read/write
-    config.h
-    icon_data.h     - Generated icon pixel data (from ico.png)
-  vendor/
-    imgui/          - Dear ImGui (bundled)
-    SDL2-2.32.10/   - SDL2 MinGW64 development files (bundled)
-PREREQUISITES
--------------
-1. MSYS2 with MinGW64 toolchain
-   Download from: https://www.msys2.org/
-   After installation, open MSYS2 MinGW64 and install the compiler:
-     pacman -S mingw-w64-x86_64-gcc make
-   NOTE: SDL2 and Dear ImGui are ALREADY included in the vendor/ folder.
-   No need to install SDL2 via pacman.
-INSTALLATION
+PING MONITOR
+============
+
+Desktop per Windows x64, C++17 con SDL2, Dear ImGui e OpenGL 3.
+La versione principale si trova in src/. ping.py è il prototipo Python originale.
+
+AVVIO E DISTRIBUZIONE
+---------------------
+Apri bin/ping_monitor.exe. Per distribuire la build MinGW di questo progetto
+copia l'eseguibile e bin/SDL2.dll nella stessa cartella. I runtime GCC, C++
+e pthread sono collegati staticamente. Le dipendenze di sistema di Windows e
+un driver OpenGL compatibile restano necessari.
+
+Le impostazioni in ping_monitor.ini e la directory sessions/ sono relative
+alla cartella di lavoro del processo. Se avvii il programma da un collegamento,
+usa una cartella di lavoro scrivibile. Il file INI è compatibile con le chiavi
+precedenti. Le nuove opzioni di registrazione, avvio dei ping e notifiche sono
+disattivate in origine.
+
+COMPILAZIONE
 ------------
-1. Install MSYS2 from https://www.msys2.org/
-2. Open "MSYS2 MinGW64" (not MSYS2 UCRT64 or MSYS)
-3. Install the compiler:
-     pacman -Syu
-     pacman -S mingw-w64-x86_64-gcc make
-4. Navigate to the project directory and build:
-     cd /path/to/ping-monitor
-     make
-   That's it. All dependencies are in vendor/.
-BUILDING
---------
-Open MSYS2 MinGW64 and navigate to the project directory:
-  cd /path/to/ping-monitor
-Build:
-  make
-The executable will be created at: bin/ping_monitor.exe
-Build and run:
-  make run
-Clean build artifacts:
-  make clean
-DISTRIBUTION
-------------
-To distribute the executable to another Windows user, copy:
-  - bin/ping_monitor.exe
-  - vendor/SDL2-2.32.10/x86_64-w64-mingw32/bin/SDL2.dll
-Place SDL2.dll in the same folder as the exe.
-No installation required on the target machine.
-USAGE
------
-1. Run the application:
-     ./bin/ping_monitor.exe
- 2. Configuration:
-    - IP address or hostname (default: 8.8.8.8)
-    - Interval (s): seconds between pings (default: 0.5)
-    - Max points: number of visible chart points (default: 30, max: 512)
-    - Rolling avg pings: number of pings to average per point (default: 4)
-    - ICMP checkbox: native ICMP API (faster) or ping.exe process (compatible)
-    - Instead of an IP you can type a process name (e.g. hearthstone.exe):
-      pressing "Go" resolves the open TCP/UDP connections of that process and
-      fills the row (plus extra rows) with the associated IPs. If the process
-      is not found, the text is treated as a hostname.
-3. Controls:
-   - "Go": start monitoring
-   - "Stop": stop monitoring
-   - "Reset": clear statistics for that target
-   - "+": add a new target row (up to 4)
-4. The chart shows:
-   - Boxplot per point (Q1-Q3 box, median line, whiskers min-max)
-   - Colored connecting segments (trace color <100ms, orange 100-300ms, red >300ms)
-   - Circle dots when no timeout, colored by value
-   - Red X on points with timeout, dark red segment leading to it
-   - Visible-point stats in the legend above the chart
-   - Global run stats in the footer below the chart
-   - Tooltip on hover over stats
-TECHNICAL NOTES
----------------
-- Uses the Windows ICMP API (IcmpSendEcho) by default, with a ping.exe
-  CreateProcess fallback for hostnames, avoiding subprocess overhead of Python.
-- Threads managed with SDL_Thread and mutex for thread safety.
-- Chart rendering uses ImDrawList (immediate mode) — no persistent
-  object overhead.
-- Zero memory leaks: all buffers have fixed maximum sizes.
-- Typical RAM usage: 10-20 MB (vs 40-80+ MB for the Python version).
-- All dependencies (SDL2, Dear ImGui) are bundled in the project.
-BUNDLED DEPENDENCIES
---------------------
-- SDL2 2.32.10  -  https://github.com/libsdl-org/SDL
-  License: zlib
-  Location: vendor/SDL2-2.32.10/
-- Dear ImGui (latest)  -  https://github.com/ocornut/imgui
-  License: MIT
-  Location: vendor/imgui/
-TROUBLESHOOTING
----------------
-Error: "gcc: command not found"
-  -> Install the compiler: pacman -S mingw-w64-x86_64-gcc make
-Error: "SDL2/SDL.h: No such file or directory"
-  -> The vendor/SDL2-2.32.10/ folder is missing. Restore from the
-     original zip or git pull.
-Error: "imgui.h: No such file or directory"
-  -> The vendor/imgui/ folder is missing.
-     Restore with: git submodule update --init  (if configured)
-Error: "SDL2.dll not found" when launching the exe
-  -> Copy SDL2.dll from vendor/SDL2-2.32.10/x86_64-w64-mingw32/bin/
-     into the same folder as ping_monitor.exe
-The chart shows no points
-  -> Check that the IP is reachable and the interval is not too low.
-The program closes immediately
-  -> Run from MSYS2 MinGW64 terminal to see error messages.
-==============================================================================
-                              END OF DOCUMENTATION
-==============================================================================
+In PowerShell con il toolchain MinGW-w64 di MSYS2 installato, ad esempio
+
+    $env:Path = "C:\msys64\mingw64\bin;" + $env:Path
+    mingw32-make -j4
+    mingw32-make run
+
+Sono necessari g++ e mingw32-make per Windows. Le librerie sono incluse in
+vendor/ (SDL2 2.32.10 e Dear ImGui). Il Makefile usa cmd.exe per le ricette.
+I sorgenti storici .c vengono compilati esplicitamente come C++17.
+Le ricompilazioni sono incrementali. mingw32-make clean elimina gli oggetti
+e gli eseguibili generati. Mantiene impostazioni, DLL e sessioni.
+
+    mingw32-make -j4 test
+    mingw32-make -j4 smoke
+
+Il primo comando esegue test numerici, di persistenza, grafica ImGui senza
+finestra, stop e rimozione durante il monitoraggio. Richiede il loopback
+IPv4 e IPv6 e ping.exe italiano o inglese. Non vengono inviati ping esterni.
+Il secondo apre temporaneamente una finestra di test, misura CPU di processo
+in percentuale di un core e working set, minimizza, ripristina e si chiude.
+Usa solo 127.0.0.1 e ::1, senza caricare le preferenze personali. Scrive una
+cattura della propria finestra in build/smoke.bmp. I file dei test sono in build/.
+I consumi variano con GPU, driver, dimensioni della finestra e carico.
+
+USO
+---
+- Aggiungi fino a quattro destinazioni con + Target. Imposta indirizzo, nome
+  facoltativo e intervallo da 0,1 a 3600 secondi. Go avvia una nuova sessione
+  e sostituisce lo storico della riga. Ferma la riga per modificare l'indirizzo.
+- ICMP attivo usa le API Windows per IPv4 e IPv6. Con un hostname il DNS viene
+  aggiornato ogni minuto, con preferenza IPv4 e nuovo tentativo dopo 5 s in
+  caso di errore. Disattiva ICMP per usare ping.exe sullo stesso IP risolto.
+  L'output italiano e inglese è supportato. Le risposte sotto 1 ms valgono 0.
+- Inserendo un nome di processo, ad esempio programma.exe, Go sostituisce
+  il nome con gli IP remoti delle connessioni TCP IPv4 stabilite e aggiunge
+  le righe libere necessarie. È una fotografia al momento dell'avvio.
+  La tabella UDP di Windows riporta solo endpoint locali. Per una destinazione
+  esclusivamente UDP inserisci l'IP remoto direttamente. La misura resta ICMP.
+- Stop richiede l'arresto senza attendere nel thread grafico. La riga in arresto
+  si libera al termine della chiamata in corso. L'attesa tra ping è interrompibile.
+  Reset riparte da zero e, se registri, apre un nuovo file. X rimuove la riga.
+- Il profilo Diagnostica sostituisce le righe dopo conferma. Include il gateway
+  IPv4 della rotta verso 8.8.8.8, Google DNS, Cloudflare e l'ultima destinazione
+  configurata se diversa. Se il gateway non è disponibile il profilo resta intatto.
+- Seleziona T1, T2, T3 o T4 per leggere le statistiche dettagliate della riga,
+  il registro delle ultime 64 interruzioni o scegliere la traccia per il CSV.
+  La spunta colorata controlla la visibilità. La raccolta rimane attiva.
+
+GRAFICO E STATISTICHE
+---------------------
+Ogni punto riassume un gruppo di N tentativi consecutivi, da 1 a 512.
+Al termine viene mostrato anche il gruppo incompleto. Cambiare N chiude il
+gruppo corrente. Ogni traccia conserva da 5 a 512 punti indipendenti in RAM.
+Riducendo il limite si conservano i più recenti. I campioni grezzi sono tenuti
+solo per lo storico corrente, il gruppo aperto e la finestra statistica recente.
+
+L'asse X usa il momento di completamento al millisecondo. L'orologio monotono
+regola la cadenza di invio. Se una risposta è lenta o scade il timeout di 3 s,
+si saltano le scadenze superate senza sovrapporre ping sullo stesso target.
+La finestra temporale in secondi e il massimo Y in millisecondi accettano 0
+per la scala automatica. La finestra è limitata dai dati ancora in memoria.
+
+- Rotella per lo zoom, trascinamento per scorrere, Riprendi per tornare dal vivo.
+  Pausa grafico congela le tracce. Le statistiche e il CSV continuano ad aggiornarsi.
+- Passa il puntatore su un punto per leggere campioni e quartili. Il box va
+  dal 25° al 75° percentile con mediana e baffi min/max. I percentili usano
+  interpolazione lineare. Il punto rappresenta media o mediana secondo le preferenze.
+- Le soglie arancione e rossa sono configurabili. Croce rossa per perdita,
+  arancione per errore senza perdita. I gruppi senza risposte sono sullo zero.
+  La legenda riporta minimo, media, massimo e perdite dei soli punti visibili.
+- Media, minimo, massimo, deviazione standard della popolazione e jitter sono
+  calcolati sulle risposte valide della sessione. Il jitter è la media delle
+  differenze assolute fra risposte valide successive. P95, P99 e perdita recente
+  coprono gli ultimi 60 secondi rispetto all'ultimo campione.
+- La perdita considera timeout e destinazioni irraggiungibili. Errori DNS,
+  di sistema e di lettura dell'output sono separati. La disponibilità temporale
+  è stimata dal primo all'ultimo risultato. Un'interruzione parte dalla prima
+  perdita e termina con la prima risposta valida. Un server può filtrare ICMP
+  pur offrendo un servizio funzionante.
+
+BACKGROUND E SESSIONI
+----------------------
+La modalità compatta resta in primo piano. Con la riduzione nell'area di
+notifica attiva, minimizza e clicca sull'icona per ripristinare. Chiudendo la
+finestra si esce. Le notifiche di Windows sono facoltative e dipendono dalle
+impostazioni di sistema. Segnalano la soglia critica, il numero configurato
+di perdite consecutive e il ripristino. La latenza genera un nuovo avviso
+solo dopo essere scesa sotto la soglia di avviso. L'avvio automatico riguarda
+i ping all'apertura dell'applicazione e non modifica l'avvio di Windows.
+
+Il grafico si ridisegna per eventi, con un limite di circa 60 FPS durante
+l'interazione o 15 FPS a basso consumo. Da minimizzato o nascosto continua
+la raccolta senza rendering.
+
+Esporta CSV salva in sessions/ tutti i campioni ancora in memoria per T1-T4
+secondo la selezione, incluso il gruppo parziale. Per conservare sessioni
+lunghe abilita la registrazione nelle impostazioni prima di avviare i ping.
+Ogni traccia ha un file progressivo con rotazione ogni 100.000 righe.
+I file rimangono su disco finché l'utente li conserva. Contengono IP e orari.
+
+Le colonne includono timestamp Unix in millisecondi, target, IP risolto
+(in registrazione), stato, RTT, transizioni DOWN/UP, totali, media e durata
+delle interruzioni. L'ultima riga contiene il riepilogo cumulativo.
+Apri CSV a monitoraggio fermo per caricare un singolo file nella traccia
+selezionata. Il riepilogo viene ricalcolato sulle righe del file. Il grafico
+usa il raggruppamento e la capacità correnti. Il caricamento lascia invariato
+l'indirizzo configurato per il prossimo Go.
+
+LICENZE
+-------
+Progetto in LICENSE. SDL2 è distribuita con licenza zlib, Dear ImGui con
+licenza MIT. I rispettivi testi sono nelle directory vendor/.

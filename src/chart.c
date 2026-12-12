@@ -1,366 +1,163 @@
-#include "chart.h"
-#include "config.h"
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
+#include "app.h"
+#include <algorithm>
+#include <cmath>
+#include <cfloat>
 
-static const ImU32 TRACE_COLORS_DARK[] = {
-    IM_COL32(80, 200, 80, 255),
-    IM_COL32(80, 150, 240, 255),
-    IM_COL32(240, 170, 50, 255),
-    IM_COL32(200, 100, 240, 255),
-};
-
-static const ImU32 TRACE_COLORS_LIGHT[] = {
-    IM_COL32(30, 160, 30, 255),
-    IM_COL32(30, 100, 200, 255),
-    IM_COL32(200, 130, 20, 255),
-    IM_COL32(160, 50, 200, 255),
-};
-
-static ImU32 trace_color(int dark, int tidx) {
-    if (dark) return TRACE_COLORS_DARK[tidx % 4];
-    return TRACE_COLORS_LIGHT[tidx % 4];
+ImVec4 trace_color(int idx,bool dark) {
+    static const ImVec4 night[] = {{.20f,.85f,.71f,1},{.38f,.68f,1,1},{.98f,.80f,.37f,1},{.82f,.56f,1,1}};
+    static const ImVec4 day[] = {{.02f,.47f,.36f,1},{.08f,.36f,.78f,1},{.67f,.42f,0,1},{.57f,.23f,.78f,1}};
+    return dark ? night[idx] : day[idx];
 }
-
-static void draw_x(ImDrawList* dl, float x, float y, float size, ImU32 col, float thickness) {
-    float hs = size * 0.5f;
-    dl->AddLine(ImVec2(x - hs, y - hs), ImVec2(x + hs, y + hs), col, thickness);
-    dl->AddLine(ImVec2(x + hs, y - hs), ImVec2(x - hs, y + hs), col, thickness);
-}
-
-static int cmp_double(const void* a, const void* b) {
-    double da = *(const double*)a, db = *(const double*)b;
-    return (da > db) - (da < db);
-}
-
-static ImU32 ping_color(double val, ImU32 trace_col) {
-    if (val <= 100.0) return trace_col;
-    if (val < 300.0) return IM_COL32(230, 150, 0, 255);
-    return IM_COL32(220, 0, 0, 255);
-}
-
-static int chart_idx(const ChartData* chart, int i) {
-    if (chart->max_points <= 0) return 0;
-    return (chart->head + i) % chart->max_points;
-}
-
-void chart_init(ChartData* chart, int max_points) {
-    memset(chart, 0, sizeof(ChartData));
-    chart->max_points = max_points;
-}
-
-int chart_add_point(ChartData* chart, int target_index, double avg_ping,
-                    const double* raw_values, int raw_count, const char* timestamp) {
-    if (chart->max_points <= 0) return 0;
-    int idx;
-    if (chart->count >= chart->max_points) {
-        idx = chart->head;
-        chart->head = (chart->head + 1) % chart->max_points;
-    } else {
-        idx = (chart->head + chart->count) % chart->max_points;
-        chart->count++;
+static void tooltip(const Point& p, const char* name) {
+    if (!ImGui::BeginTooltip()) return;
+    ImGui::Text("%s   %s",name,time_label(p.time(),true).c_str());
+    if (p.valid) {
+        ImGui::Text("Media %.2f   Mediana %.2f ms",p.mean,p.median);
+        ImGui::Text("Min %d   Q1 %.2f   Q3 %.2f   Max %d",p.low,p.q1,p.q3,p.high);
     }
-    ChartPoint* p = &chart->points[idx];
-    p->target_index = target_index;
-    p->round = chart->next_round++;
-    p->avg_ping = avg_ping;
-    p->history_count = raw_count < MAX_HISTORY_VALUES ? raw_count : MAX_HISTORY_VALUES;
-    memcpy(p->history_raw, raw_values, sizeof(double) * p->history_count);
-    if (timestamp) {
-        strncpy(p->timestamp, timestamp, sizeof(p->timestamp) - 1);
-        p->timestamp[sizeof(p->timestamp) - 1] = '\0';
-    } else {
-        p->timestamp[0] = '\0';
+    ImGui::Text("Persi %d   Errori %d   Totale %d",p.lost,p.errors,int(p.raw.size()));
+    ImGui::Separator();
+    std::string values;
+    for (auto s : p.raw) {
+        if (!values.empty()) values += "  ";
+        values += s.ok() ? std::to_string(s.ms) : status_name(s.status);
     }
-    return 1;
+    ImGui::PushTextWrapPos(480);
+    ImGui::TextUnformatted(values.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
 }
 
-void chart_clear(ChartData* chart) {
-    chart->count = 0;
-    chart->head = 0;
-    chart->next_round = 0;
-}
-
-void chart_render(const ChartData* chart, int target_count, const char* const* target_ips,
-                  const TargetStats* stats, ImVec2 size, int dark, int use_mean) {
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImVec2 p_min = ImGui::GetCursorScreenPos();
-    ImVec2 canvas_max = ImVec2(p_min.x + size.x, p_min.y + size.y);
-
-    const float margin_left = 55.0f;
-    const float margin_right = 15.0f;
-    const float margin_top = 40.0f;
-    const float margin_bottom = 80.0f;
-
-    ImVec2 plot_min = ImVec2(p_min.x + margin_left, p_min.y + margin_top);
-    ImVec2 plot_max = ImVec2(canvas_max.x - margin_right, canvas_max.y - margin_bottom);
-
-    ImU32 plot_bg = dark ? IM_COL32(20, 20, 30, 255) : IM_COL32(245, 245, 250, 255);
-    ImU32 plot_border = dark ? IM_COL32(60, 60, 80, 255) : IM_COL32(160, 160, 170, 255);
-    ImU32 grid_line = dark ? IM_COL32(50, 50, 65, 120) : IM_COL32(190, 190, 200, 120);
-    ImU32 text_color = dark ? IM_COL32(180, 180, 180, 200) : IM_COL32(80, 80, 80, 200);
-
-    dl->AddRectFilled(plot_min, plot_max, plot_bg);
-    dl->AddRect(plot_min, plot_max, plot_border);
-
-    typedef struct {
-        double sum;
-        double min;
-        double max;
-        int lost;
-        int count;
-    } VisibleStats;
-    VisibleStats vis[MAX_TARGETS] = {{0}};
-
-    for (int i = 0; i < chart->count; i++) {
-        const ChartPoint* pt = &chart->points[chart_idx(chart, i)];
-        int t = pt->target_index;
-        if (t >= target_count) continue;
-        VisibleStats* v = &vis[t];
-        for (int h = 0; h < pt->history_count; h++) {
-            double val = pt->history_raw[h];
-            if (val < 0) {
-                v->lost++;
-            } else {
-                if (v->count == 0 || val < v->min) v->min = val;
-                if (v->count == 0 || val > v->max) v->max = val;
-                v->sum += val;
-                v->count++;
-            }
-        }
-    }
-    float legend_y = p_min.y + 10.0f;
-    float legend_x = p_min.x + margin_left;
-    float legend_item_gap = 30.0f;
-    ImU32 legend_text = dark ? IM_COL32(220, 220, 220, 255) : IM_COL32(30, 30, 30, 255);
-    ImU32 legend_dim = dark ? IM_COL32(140, 140, 150, 200) : IM_COL32(100, 100, 110, 200);
-    float cx = legend_x;
-    for (int t = 0; t < target_count; t++) {
-        const char* ip = target_ips[t];
-        if (!ip || ip[0] == '\0') continue;
-        dl->AddRectFilled(ImVec2(cx, legend_y), ImVec2(cx + 12.0f, legend_y + 10.0f), trace_color(dark, t));
-        cx += 16.0f;
-        ImVec2 tsize = ImGui::CalcTextSize(ip);
-        dl->AddText(ImVec2(cx, legend_y), legend_text, ip);
-        cx += tsize.x + 6.0f;
-        if (vis[t].count > 0 || vis[t].lost > 0) {
-            char buf[80];
-            double avg = vis[t].count > 0 ? vis[t].sum / vis[t].count : 0;
-            snprintf(buf, sizeof(buf), "%.0f %.0f %.0f; %d", vis[t].max, avg, vis[t].min, vis[t].lost);
-            ImVec2 ssize = ImGui::CalcTextSize(buf);
-            dl->AddText(ImVec2(cx, legend_y), legend_dim, buf);
-            char id[32];
-            snprintf(id, sizeof(id), "##v%d", t);
-            ImGui::SetCursorScreenPos(ImVec2(cx, legend_y));
-            ImGui::InvisibleButton(id, ssize);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Massimo Media Minimo; Persi");
-            cx += ssize.x;
-        }
-        cx += legend_item_gap;
-    }
-
-    float plot_w = plot_max.x - plot_min.x;
-    float plot_h = plot_max.y - plot_min.y;
-
-    int total_points[MAX_TARGETS] = {0};
-    int min_round = 0, max_round = 0;
-    if (chart->count > 0) {
-        min_round = chart->points[chart_idx(chart, 0)].round;
-        max_round = chart->points[chart_idx(chart, 0)].round;
-    }
-    for (int i = 0; i < chart->count; i++) {
-        const ChartPoint* pt = &chart->points[chart_idx(chart, i)];
-        int t = pt->target_index;
-        int r = pt->round;
-        if (t < MAX_TARGETS) total_points[t]++;
-        if (r < min_round) min_round = r;
-        if (r > max_round) max_round = r;
-    }
-
-    int span = max_round - min_round;
-    if (span < 1) span = 1;
-
-    double global_max = 10.0;
-    for (int i = 0; i < chart->count; i++) {
-        const ChartPoint* pt = &chart->points[chart_idx(chart, i)];
-        for (int j = 0; j < pt->history_count; j++) {
-            double v = pt->history_raw[j];
-            if (v > 0 && v > global_max) global_max = v * 1.1;
-        }
-    }
-    if (global_max < 10.0) global_max = 10.0;
-
-    auto val_to_y = [&](double v) -> float {
-        if (v <= 0) v = 0;
-        return plot_max.y - (float)((v / global_max) * plot_h);
+void chart_render(App& app) {
+    const auto& c = app.cfg;
+    auto& view = app.view;
+    auto series = [&](int i) -> const std::deque<Point>& {
+        return view.paused ? view.frozen[i] : app.rows[i]->history.points;
     };
-
-    for (int i = 0; i <= 5; i++) {
-        double val = (global_max / 5.0) * i;
-        float y = plot_max.y - (float)((val / global_max) * plot_h);
-        dl->AddLine(ImVec2(plot_min.x, y), ImVec2(plot_max.x, y), grid_line, 1.0f);
-        char label[32];
-        snprintf(label, sizeof(label), "%.0f", val);
-        ImVec2 tsize = ImGui::CalcTextSize(label);
-        dl->AddText(ImVec2(plot_min.x - tsize.x - 8, y - tsize.y * 0.5f), text_color, label);
+    Tick oldest = INT64_MAX, newest = 0;
+    for (int i=0;i<c.target_count;++i) {
+        auto& pts = series(i);
+        if (!c.targets[i].visible || pts.empty()) continue;
+        oldest = std::min(oldest,pts.front().time());
+        newest = std::max(newest,pts.back().time());
+    }
+    auto dl = ImGui::GetWindowDrawList();
+    ImVec2 origin = ImGui::GetCursorScreenPos();
+    float width = std::max(300.f,ImGui::GetContentRegionAvail().x);
+    float height = std::max(168.f,ImGui::GetContentRegionAvail().y-4);
+    ImGui::InvisibleButton("##plot",ImVec2(width,height));
+    const bool dark = c.dark_mode;
+    auto text = ImGui::GetColorU32(ImGuiCol_Text);
+    auto grid = ImGui::GetColorU32(ImGuiCol_Border);
+    dl->AddRectFilled(origin,{origin.x+width,origin.y+height},
+                      dark ? IM_COL32(17,23,34,255) : IM_COL32(246,248,251,255),6);
+    if (!newest) {
+        const char* msg = "In attesa di punti visibili";
+        dl->AddText({origin.x+(width-ImGui::CalcTextSize(msg).x)/2,origin.y+height/2-7},text,msg);
+        return;
+    }
+    float left = origin.x+60, top = origin.y+42, w = width-114, h = height-80;
+    Tick full = std::max<Tick>(1000,newest-oldest);
+    Tick span = view.span ? view.span : (c.seconds ? Tick(c.seconds)*1000 : full);
+    Tick end = view.end ? view.end : newest;
+    auto& io = ImGui::GetIO();
+    bool hover = ImGui::IsItemHovered();
+    if (hover && io.MouseWheel) {
+        if (!view.paused) app.pause();
+        double ratio = std::clamp((io.MousePos.x-left)/w,0.f,1.f);
+        Tick zoom = std::clamp<Tick>(Tick(span*std::pow(.75,io.MouseWheel)),100,
+                                    std::max(full,Tick(c.seconds)*1000));
+        end += Tick((zoom-span)*(1-ratio));
+        span = view.span = zoom;
+        view.end = end;
+    }
+    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0)) {
+        if (!view.paused) app.pause();
+        view.end = end -= Tick(io.MouseDelta.x*span/w);
+    }
+    end = std::clamp(end,std::min(newest,oldest+span),newest);
+    if (view.end) view.end = end;
+    Tick start = end-span;
+    auto x = [&](Tick t){ return left + float(double(t-start)/span)*w; };
+    double ceiling = 10;
+    for (int i=0;i<c.target_count;++i) {
+        if (!c.targets[i].visible) continue;
+        double sum = 0;
+        int n=0, lost=0, lo=INT_MAX, hi=0;
+        for (auto& p : series(i)) {
+            if (p.time()<start || p.time()>end) continue;
+            lost += p.lost;
+            if (!p.valid) continue;
+            sum += p.mean*p.valid;
+            n += p.valid;
+            lo = std::min(lo,p.low);
+            hi = std::max(hi,p.high);
+        }
+        ceiling = std::max(ceiling,hi*1.1);
+        char buf[128];
+        if (n) snprintf(buf,sizeof buf,"T%d  %d / %.1f / %d   -%d",i+1,lo,sum/n,hi,lost);
+        else snprintf(buf,sizeof buf,"T%d  --   -%d",i+1,lost);
+        dl->AddText({origin.x+12+i*(width-24)/c.target_count,origin.y+10},
+                    ImGui::GetColorU32(trace_color(i,dark)),buf);
+    }
+    if (c.y_limit) ceiling = c.y_limit;
+    auto y = [&](double v){return top+h-float(v/ceiling)*h;};
+    for (int i=0;i<=4;++i) {
+        double ms = ceiling*i/4;
+        char buf[32];
+        snprintf(buf,sizeof buf,"%.1f",ms);
+        dl->AddText({left-ImGui::CalcTextSize(buf).x-10,y(ms)-7},text,buf);
+        dl->AddLine({left,y(ms)},{left+w,y(ms)},grid);
+    }
+    int ticks = std::max(2,int(w/128));
+    for (int i=0;i<=ticks;++i) {
+        Tick t = start+span*i/ticks;
+        auto stamp = time_label(t);
+        if (span>60000) stamp.resize(8);
+        dl->AddText({x(t)-ImGui::CalcTextSize(stamp.c_str()).x/2,top+h+12},text,stamp.c_str());
+        dl->AddLine({x(t),top},{x(t),top+h},grid);
     }
 
-    dl->PushClipRect(plot_min, plot_max, true);
-
-    float box_w = 0.25f * plot_w / (float)span;
-    if (box_w > plot_w * 0.3f) box_w = plot_w * 0.3f;
-    if (box_w < 3.0f) box_w = 3.0f;
-
-    for (int t = 0; t < target_count; t++) {
-        if (total_points[t] == 0) continue;
-
-        ImU32 col = trace_color(dark, t);
-        ImU32 timeout_col = dark ? IM_COL32(220, 50, 50, 255) : IM_COL32(200, 40, 40, 255);
-        ImU32 timeout_seg_col = IM_COL32(140, 20, 20, 255);
-        ImU32 box_fill = (col & 0x00FFFFFF) | 0x80000000;
-        ImU32 whisker_line = (col & 0x00FFFFFF) | 0x90000000;
-        ImU32 median_line = dark ? IM_COL32(255, 255, 255, 180) : IM_COL32(0, 0, 0, 180);
-
-        int has_prev = 0;
-        float prev_x = 0;
-        double prev_use_val = 0;
-
-        for (int i = 0; i < chart->count; i++) {
-            const ChartPoint* pt = &chart->points[chart_idx(chart, i)];
-            if (pt->target_index != t) continue;
-            float x = plot_min.x + (float)(pt->round - min_round) / span * plot_w;
-
-            int has_timeout = 0;
-            double valid_vals[MAX_HISTORY_VALUES] = {0};
-            int valid_count = 0;
-            for (int h = 0; h < pt->history_count; h++) {
-                double v = pt->history_raw[h];
-                if (v < 0) { has_timeout = 1; }
-                else { valid_vals[valid_count++] = v; }
+    const Point* nearest = nullptr;
+    int index = 0;
+    float best = 18*18;
+    dl->PushClipRect({left-7,top-7},{left+w+7,top+h+7},true);
+    for (int i=0;i<c.target_count;++i) {
+        if (!c.targets[i].visible) continue;
+        auto col = ImGui::GetColorU32(trace_color(i,dark));
+        auto red = IM_COL32(240,75,83,255);
+        auto amber = IM_COL32(245,150,35,255);
+        bool prev = false;
+        ImVec2 last;
+        const auto& pts = series(i);
+        float half = std::clamp(w/std::max<size_t>(1,pts.size())*.18f,1.f,12.f);
+        for (auto& p : pts) {
+            if (p.time()<start || p.time()>end) continue;
+            double v = c.use_mean ? p.mean : p.median;
+            ImVec2 pos{x(p.time()),y(v)};
+            auto color = v>=c.critical ? red : v>=c.warning ? amber : col;
+            if (p.valid && prev) dl->AddLine(last,pos,p.lost ? red : color,1.8f);
+            prev = p.valid>0;
+            last = pos;
+            if (c.boxes && p.valid>1) {
+                dl->AddLine({pos.x,y(p.high)},{pos.x,y(p.low)},col);
+                for (int ms : {p.low,p.high}) dl->AddLine({pos.x-half,y(ms)},{pos.x+half,y(ms)},col);
+                dl->AddRectFilled({pos.x-half,y(p.q3)},{pos.x+half,y(p.q1)},(col & 0x00ffffff)|0x77000000);
+                dl->AddLine({pos.x-half,y(p.median)},{pos.x+half,y(p.median)},text);
             }
-
-            double use_val = -1;
-            if (valid_count == 1) {
-                use_val = valid_vals[0];
-            } else if (valid_count >= 2) {
-                qsort(valid_vals, valid_count, sizeof(double), cmp_double);
-                double med = valid_count % 2 == 1
-                    ? valid_vals[valid_count / 2]
-                    : (valid_vals[valid_count / 2 - 1] + valid_vals[valid_count / 2]) * 0.5;
-                use_val = (use_mean && pt->avg_ping > 0) ? pt->avg_ping : med;
-            }
-
-            if (has_prev && use_val > 0) {
-                ImU32 line_col = has_timeout ? timeout_seg_col : ping_color(use_val, col);
-                dl->AddLine(ImVec2(prev_x, val_to_y(prev_use_val)), ImVec2(x, val_to_y(use_val)), line_col, 2.0f);
-            }
-            if (use_val > 0) {
-                has_prev = 1;
-                prev_use_val = use_val;
-                prev_x = x;
-            } else {
-                has_prev = 0;
-            }
-
-            if (valid_count == 0 && has_timeout) {
-                draw_x(dl, x, val_to_y(0), 12.0f, timeout_col, 2.0f);
-            } else if (valid_count == 1) {
-                float vy = val_to_y(valid_vals[0]);
-                float half_w = box_w * 0.5f;
-                dl->AddRectFilled(ImVec2(x - half_w, vy - 2.5f), ImVec2(x + half_w, vy + 2.5f), box_fill);
-                if (has_timeout) {
-                    draw_x(dl, x, vy, 12.0f, timeout_col, 2.0f);
-                } else {
-                    dl->AddCircleFilled(ImVec2(x, vy), 6.0f, ping_color(valid_vals[0], col));
-                }
-            } else if (valid_count >= 2) {
-                double mn = valid_vals[0], mx = valid_vals[0];
-                for (int v = 0; v < valid_count; v++) {
-                    if (valid_vals[v] < mn) mn = valid_vals[v];
-                    if (valid_vals[v] > mx) mx = valid_vals[v];
-                }
-                double median = valid_count % 2 == 1
-                    ? valid_vals[valid_count / 2]
-                    : (valid_vals[valid_count / 2 - 1] + valid_vals[valid_count / 2]) * 0.5;
-
-                double q1_idx = valid_count * 0.25;
-                int q1_low = (int)q1_idx;
-                double q1_frac = q1_idx - q1_low;
-                if (q1_low >= valid_count - 1) q1_low = valid_count - 2;
-                double q1 = valid_vals[q1_low] * (1.0 - q1_frac) + valid_vals[q1_low + 1] * q1_frac;
-
-                double q3_idx = valid_count * 0.75;
-                int q3_low = (int)q3_idx;
-                double q3_frac = q3_idx - q3_low;
-                if (q3_low >= valid_count - 1) q3_low = valid_count - 2;
-                double q3 = valid_vals[q3_low] * (1.0 - q3_frac) + valid_vals[q3_low + 1] * q3_frac;
-
-                float y_q1 = val_to_y(q1), y_q3 = val_to_y(q3);
-                float y_med = val_to_y(median), y_min = val_to_y(mn), y_max = val_to_y(mx);
-                float y_dot = val_to_y(use_val);
-
-                dl->AddRectFilled(ImVec2(x - box_w * 0.5f, y_q3), ImVec2(x + box_w * 0.5f, y_q1), box_fill);
-                dl->AddLine(ImVec2(x - box_w * 0.5f, y_med), ImVec2(x + box_w * 0.5f, y_med), median_line, 2.0f);
-                dl->AddLine(ImVec2(x, y_min), ImVec2(x, y_max), whisker_line, 1.5f);
-                dl->AddLine(ImVec2(x - box_w * 0.5f, y_min), ImVec2(x + box_w * 0.5f, y_min), whisker_line, 1.5f);
-                dl->AddLine(ImVec2(x - box_w * 0.5f, y_max), ImVec2(x + box_w * 0.5f, y_max), whisker_line, 1.5f);
-                if (has_timeout) {
-                    draw_x(dl, x, y_dot, 12.0f, timeout_col, 2.0f);
-                } else {
-                    dl->AddCircleFilled(ImVec2(x, y_dot), 6.0f, ping_color(use_val, col));
-                }
+            if (p.lost || p.errors) {
+                auto mark = p.lost ? red : amber;
+                dl->AddLine({pos.x-4,pos.y-4},{pos.x+4,pos.y+4},mark,2);
+                dl->AddLine({pos.x-4,pos.y+4},{pos.x+4,pos.y-4},mark,2);
+            } else dl->AddCircleFilled(pos,half<2 ? 2 : 4,color,10);
+            float dx = pos.x-io.MousePos.x, dy = pos.y-io.MousePos.y;
+            if (hover && dx*dx+dy*dy<best) {
+                best = dx*dx+dy*dy;
+                nearest = &p;
+                index = i;
             }
         }
     }
-
     dl->PopClipRect();
-
-    if (chart->count > 0) {
-        int label_count = (int)(plot_w / 100.0f);
-        if (label_count < 2) label_count = 2;
-        int label_step = span / label_count;
-        if (label_step < 1) label_step = 1;
-
-        for (int i = 0; i < chart->count; i++) {
-            const ChartPoint* pt = &chart->points[chart_idx(chart, i)];
-            int rpos = pt->round - min_round;
-            if ((rpos == 0 || rpos == span || (rpos % label_step == 0)) && pt->timestamp[0]) {
-                float px = plot_min.x + (float)rpos / span * plot_w;
-                ImVec2 tsize = ImGui::CalcTextSize(pt->timestamp);
-                dl->AddText(ImVec2(px - tsize.x * 0.5f, plot_max.y + 5.0f), text_color, pt->timestamp);
-            }
-        }
-    }
-
-    if (chart->count == 0) {
-        dl->AddText(ImVec2(plot_min.x + plot_w * 0.5f, plot_min.y + plot_h * 0.5f - 8),
-                    text_color, "In attesa di dati...");
-    }
-
-    float footer_y = plot_max.y + 25.0f;
-    ImU32 footer_label = dark ? IM_COL32(200, 200, 200, 255) : IM_COL32(50, 50, 50, 255);
-    float fx = legend_x;
-    for (int t = 0; t < target_count; t++) {
-        const char* ip = target_ips[t];
-        if (!ip || ip[0] == '\0' || !stats || !stats[t].active) continue;
-        dl->AddText(ImVec2(fx, footer_y), trace_color(dark, t), ip);
-        ImVec2 ip_sz = ImGui::CalcTextSize(ip);
-        fx += ip_sz.x + 8.0f;
-        char buf[96];
-        double pct = stats[t].total > 0 ? (double)stats[t].lost / stats[t].total * 100.0 : 0.0;
-        snprintf(buf, sizeof(buf), "%.0f %.0f %.0f; %d/%d  %.2f%%",
-                 stats[t].max, stats[t].avg, stats[t].min,
-                 stats[t].lost, stats[t].total, pct);
-        ImVec2 buf_sz = ImGui::CalcTextSize(buf);
-        dl->AddText(ImVec2(fx, footer_y), footer_label, buf);
-        char id[32];
-        snprintf(id, sizeof(id), "##g%d", t);
-        ImGui::SetCursorScreenPos(ImVec2(fx, footer_y));
-        ImGui::InvisibleButton(id, buf_sz);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Massimo Media Minimo; Persi/Totali  Percentuale");
-        fx += buf_sz.x + 30.0f;
-    }
+    if (nearest) tooltip(*nearest,app.rows[index]->source.c_str());
 }
