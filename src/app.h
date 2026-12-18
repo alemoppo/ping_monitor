@@ -24,7 +24,7 @@ struct App {
     View view;
     std::string message;
     bool dirty = false, compact = false;
-    int selected = 0;
+    int selected = -1;
     void start(int i);
     void resolve(int i);
     void stop(int i);

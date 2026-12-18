@@ -4,13 +4,40 @@
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
 #include "icon_data.h"
+#include <SDL_syswm.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #ifdef MONITOR_SMOKE_TEST
 #include "../tests/smoke.h"
 #endif
 
-static void theme(bool dark) {
+static auto get_window_dpi() {
+    auto user32 = GetModuleHandleW(L"user32.dll");
+    auto address = user32 ? GetProcAddress(user32,"GetDpiForWindow") : nullptr;
+    UINT (WINAPI* get_dpi)(HWND) = nullptr;
+    static_assert(sizeof(get_dpi)==sizeof(address));
+    std::memcpy(&get_dpi,&address,sizeof(get_dpi));
+    return get_dpi;
+}
+
+static float window_scale(SDL_Window* window) {
+    static const auto get_dpi = get_window_dpi();
+    SDL_SysWMinfo info{};
+    SDL_VERSION(&info.version);
+    if (get_dpi && SDL_GetWindowWMInfo(window,&info)) {
+        UINT dpi = get_dpi(info.info.win.window);
+        if (dpi) return std::clamp(dpi / 96.0f,1.0f,3.0f);
+    }
+    int display = SDL_GetWindowDisplayIndex(window);
+    float dpi = 0;
+    if (display >= 0 && SDL_GetDisplayDPI(display,&dpi,nullptr,nullptr)==0 && dpi >= 96)
+        return std::clamp(dpi / 96.0f,1.0f,3.0f);
+    return 1.0f;
+}
+
+static void theme(bool dark, float scale, const ImGuiStyle& base) {
+    ImGui::GetStyle() = base;
     if (dark) ImGui::StyleColorsDark();
     else ImGui::StyleColorsLight();
     auto& style = ImGui::GetStyle();
@@ -25,17 +52,21 @@ static void theme(bool dark) {
         style.Colors[ImGuiCol_FrameBg] = {.12f,.18f,.25f,1};
         style.Colors[ImGuiCol_CheckMark] = {.26f,.84f,.72f,1};
     }
+    style.ScaleAllSizes(scale);
+    style.FontScaleDpi = scale;
 }
 
 static void run(SDL_Window* window,App& app) {
     app.desktop.init(window);
     bool dark = app.cfg.dark_mode;
-    theme(dark);
+    float scale = window_scale(window);
+    const ImGuiStyle base_style = ImGui::GetStyle();
+    theme(dark,scale,base_style);
     if (app.cfg.auto_start) {
         int n = app.cfg.target_count;
         for (int i=0;i<n;++i) app.resolve(i);
     }
-    bool quit = false, draw = true;
+    bool quit = false, draw = true, check_dpi = false;
     Uint64 next = 0, save_at = 0;
     int extra = 2;
     while (!quit) {
@@ -47,8 +78,20 @@ static void run(SDL_Window* window,App& app) {
             ImGui_ImplSDL2_ProcessEvent(&e);
             if (e.type == SDL_QUIT || (e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_CLOSE))
                 quit = true;
-            if (e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_MINIMIZED && app.cfg.tray)
-                app.desktop.hide();
+            if (e.type==SDL_WINDOWEVENT && e.window.windowID==SDL_GetWindowID(window)) {
+                switch (e.window.event) {
+                    case SDL_WINDOWEVENT_MINIMIZED:
+                        if (app.cfg.tray) app.desktop.hide();
+                        break;
+                    case SDL_WINDOWEVENT_MOVED:
+                    case SDL_WINDOWEVENT_SIZE_CHANGED:
+                    case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+                    case SDL_WINDOWEVENT_RESTORED:
+                    case SDL_WINDOWEVENT_SHOWN:
+                        check_dpi = true;
+                        break;
+                }
+            }
             if (e.type!=SDL_SYSWMEVENT) {
                 draw = true;
                 extra = 2; // ImGui may defer the release event or a tooltip to a later frame.
@@ -66,7 +109,13 @@ static void run(SDL_Window* window,App& app) {
         if (app.dirty && !save_at) save_at = now+500;
         if (save_at && now>=save_at) { app.save(); save_at=0; draw=true; }
         if (!hidden && (draw || extra) && now>=next) {
-            if (dark!=app.cfg.dark_mode) { dark = app.cfg.dark_mode; theme(dark); }
+            float current_scale = check_dpi ? window_scale(window) : scale;
+            check_dpi = false;
+            if (dark!=app.cfg.dark_mode || current_scale!=scale) {
+                dark = app.cfg.dark_mode;
+                scale = current_scale;
+                theme(dark,scale,base_style);
+            }
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplSDL2_NewFrame();
             ImGui::NewFrame();
@@ -103,6 +152,7 @@ int main() {
     SDL_SetMainReady();
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2,2),&data)) return 1;
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS,"permonitorv2");
     if (SDL_Init(SDL_INIT_VIDEO)<0) { WSACleanup(); return 1; }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0);

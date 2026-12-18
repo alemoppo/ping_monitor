@@ -59,12 +59,12 @@ static void details(const Row& r) {
     auto& h = r.history;
     auto& s = h.stats;
     if (!s.total()) {
-        ImGui::TextDisabled("Seleziona T1-T4 per i dettagli della sessione.");
+        ImGui::TextDisabled("In attesa dei dati della sessione.");
         return;
     }
-    ImGui::TextColored({.34f,.65f,.92f,1},"%s  %s  %s    %s    %s",
+    ImGui::TextColored({.34f,.65f,.92f,1},"%s  %s  %s    %s",
         r.replay ? "Archivio" : r.worker ? "In corso" : "Riepilogo",r.source.c_str(),
-        r.source!=r.endpoint ? r.endpoint.c_str() : "",time_label(s.last,true).c_str(),
+        r.source!=r.endpoint ? r.endpoint.c_str() : "",
         r.log.active() ? "CSV attivo" : "");
     ImGui::Text("Risposte %lld   Persi %lld / %lld (%.2f%%)   Errori %lld   Persi consecutivi %lld",
                 (long long)s.valid,(long long)s.lost,(long long)(s.lost+s.valid),s.loss(),
@@ -83,12 +83,12 @@ static void details(const Row& r) {
     ImGui::SameLine();
     if (ImGui::SmallButton("Registro")) ImGui::OpenPopup("Interruzioni");
     if (ImGui::BeginPopup("Interruzioni")) {
-        ImGui::TextUnformatted("Ultime 64 interruzioni");
-        if (s.down_since) ImGui::Text("%s   senza risposta",time_label(s.down_since,true).c_str());
+        ImGui::TextUnformatted("Ultime 64 interruzioni dal primo campione");
+        if (s.down_since) ImGui::Text("+%lld s   senza risposta",(long long)((s.down_since-s.first)/1000));
         if (!s.interruptions) ImGui::TextDisabled("Nessuna interruzione");
         for (auto it=s.events.rbegin();it!=s.events.rend();++it)
-            ImGui::Text("%s - %s   %.2f s",time_label(it->begin,true).c_str(),
-                        time_label(it->end).c_str(),(it->end-it->begin)/1000.);
+            ImGui::Text("+%lld s   durata %.2f s",(long long)((it->begin-s.first)/1000),
+                        (it->end-it->begin)/1000.);
         ImGui::EndPopup();
     }
 }
@@ -144,7 +144,7 @@ static void toolbar(App& a) {
         a.desktop.compact(true);
     }
     ImGui::SameLine();
-    ImGui::BeginDisabled(running);
+    ImGui::BeginDisabled(running || a.selected < 0);
     if (ImGui::Button("Apri CSV")) {
         auto path = a.desktop.choose_csv();
         if (!path.empty()) {
@@ -160,10 +160,10 @@ static void toolbar(App& a) {
     hint("Carica un CSV nella traccia selezionata a monitoraggio fermo");
     ImGui::EndDisabled();
     ImGui::SameLine();
-    auto& r = *a.rows[a.selected];
-    ImGui::BeginDisabled(!r.history.stats.total());
+    ImGui::BeginDisabled(a.selected < 0 || !a.rows[a.selected < 0 ? 0 : a.selected]->history.stats.total());
     if (ImGui::Button("Esporta CSV")) {
         std::filesystem::path file;
+        auto& r = *a.rows[a.selected];
         a.message = export_recent("sessions",r.source,a.selected,r.history,file)
             ? "Storico esportato in "+file.string() : "Esportazione non riuscita";
     }
@@ -180,8 +180,10 @@ static void targets(App& a) {
         ImGui::PushStyleColor(ImGuiCol_Text,trace_color(i,c.dark_mode));
         char id[8];
         snprintf(id,sizeof id,"T%d",i+1);
-        if (ImGui::Selectable(id,a.selected==i,0,{27,26})) a.selected = i;
-        hint("Seleziona la traccia per statistiche, registro e CSV");
+        float dpi = ImGui::GetStyle().FontScaleDpi;
+        if (ImGui::Selectable(id,a.selected==i,0,{27*dpi,26*dpi}))
+            a.selected = a.selected == i ? -1 : i;
+        hint("Clic per mostrare i dettagli, di nuovo per nasconderli");
         ImGui::PopStyleColor();
         ImGui::SameLine();
         a.dirty |= ImGui::Checkbox("##visible",&t.visible);
@@ -199,7 +201,7 @@ static void targets(App& a) {
         a.dirty |= ImGui::InputTextWithHint("##label","Nome",t.label,sizeof t.label);
         ImGui::SameLine();
         a.dirty |= ImGui::Checkbox("ICMP",&t.use_icmp);
-        hint("API nativa. Disattiva per usare ping.exe (italiano o inglese)");
+        hint("Preferisce l'API nativa. Disattiva per forzare ping.exe (italiano o inglese)");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(65);
         if (ImGui::InputFloat("s",&t.interval,0,0,"%.3f")) { c.validate(); a.dirty = true; }
@@ -208,7 +210,6 @@ static void targets(App& a) {
         ImGui::SameLine();
         ImGui::BeginDisabled(r.stopping);
         if (ImGui::Button(r.stopping?"...":r.worker?"Stop":"Go",{52,0})) {
-            a.selected = i;
             if (r.worker) a.stop(i); else a.resolve(i);
         }
         ImGui::SameLine();
@@ -250,8 +251,10 @@ void App::render() {
             ImGui::SameLine();
             ImGui::TextUnformatted(message.c_str());
         }
-        ImGui::Separator();
-        details(*rows[selected]);
+        if (selected >= 0) {
+            ImGui::Separator();
+            details(*rows[selected]);
+        }
         ImGui::Separator();
         if (ImGui::Button(view.paused?"Riprendi":"Pausa grafico")) pause();
         ImGui::SameLine();

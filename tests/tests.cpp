@@ -1,5 +1,7 @@
 #define SDL_MAIN_HANDLED
 #include "app.h"
+#include <iphlpapi.h>
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -48,6 +50,39 @@ static void statistics() {
           offline.stats.valid==1 && offline.stats.events.size()==1,"zero-ms recovery");
     std::cout << "PASS statistics, bounds, clock" << std::endl;
 }
+
+static void recent_statistics() {
+    History h;
+    for (int i=0;i<2200;++i) {
+        Tick time = 100000+i*47+(i>=1600 ? 60000 : 0);
+        auto status = i%7==0 ? Status::Timeout : i%5==0 ? Status::Dns : Status::Ok;
+        h.add({time,i%48, status},23,30,false);
+        if (i%11!=0) continue;
+
+        h.update_recent();
+        std::vector<int> valid;
+        int lost = 0;
+        for (auto s : h.recent) {
+            if (s.ok()) valid.push_back(s.ms);
+            if (s.lost()) ++lost;
+        }
+        std::sort(valid.begin(),valid.end());
+        auto percentile = [&](double p) {
+            if (valid.empty()) return 0.;
+            double index = (valid.size()-1)*p;
+            size_t lo = size_t(index), hi = size_t(std::ceil(index));
+            return valid[lo]+(index-lo)*(valid[hi]-valid[lo]);
+        };
+        check(h.recent.size() <= 601 && h.recent.front().time > time-60000,"recent window limits");
+        check(h.recent_valid==int(valid.size()) && h.recent_sent==int(valid.size())+lost &&
+              std::abs(h.p95-percentile(.95))<.001 && std::abs(h.p99-percentile(.99))<.001,
+              "incremental percentiles");
+        check(std::abs(h.recent_loss-100.0*lost/std::max(1,h.recent_sent))<.001,
+              "incremental losses");
+    }
+    std::cout << "PASS sliding percentiles, repeated RTTs and window eviction" << std::endl;
+}
+
 static void files() {
     namespace fs = std::filesystem;
     fs::path dir = "build";
@@ -96,18 +131,48 @@ static void network() {
           parse_legacy("durata=17ms TTL=64").ms==17 && parse_legacy("time=22ms").ms==22 &&
           parse_legacy("???").status==Status::Parse,"localized output");
     HANDLE stop = CreateEventW(nullptr,TRUE,FALSE,nullptr);
-    for (const char* host : {"127.0.0.1","::1"}) {
-        Probe p;
+    Probe p;
+    for (const char* host : {"127.0.0.1","127.0.0.1","::1","::1","127.0.0.1"}) {
         auto s = p.send(host,true,stop);
-        std::cout << host << " " << p.endpoint() << " " << status_name(s.status) << std::endl;
         check(s.ok() && p.endpoint()==host,"native loopback");
     }
-    Probe legacy;
-    auto s = legacy.send("127.0.0.1",false,stop);
-    std::cout << "ping.exe " << status_name(s.status) << std::endl;
-    check(s.ok() && s.ms<128,"ping.exe loopback");
+    for (const char* host : {"127.0.0.1","::1"}) {
+        auto s = p.send(host,false,stop);
+        check(s.ok() && s.ms<128 && p.endpoint()==host,"ping.exe loopback");
+    }
+    SetEvent(stop);
+    check(p.send("127.0.0.1",true,stop).status==Status::Local &&
+          p.send("127.0.0.1",false,stop).status==Status::Local,"stop before probe");
     CloseHandle(stop);
     std::cout << "PASS native IPv4, IPv6, DNS, legacy" << std::endl;
+}
+
+static void stop_in_flight() {
+    const char* silent_loopback = "127.255.255.255";
+    DWORD loopback, broadcast;
+    if (GetBestInterface(inet_addr("127.0.0.1"),&loopback) ||
+        GetBestInterface(inet_addr(silent_loopback),&broadcast) || loopback!=broadcast) {
+        std::cout << "SKIP ICMP stop: no loopback route for the non-responding address\n";
+        return;
+    }
+    HANDLE stop = CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    check(stop!=nullptr,"stop event");
+    Probe p;
+    auto sample = p.send(silent_loopback,true,stop);
+    if (sample.status!=Status::Timeout) {
+        std::cout << "SKIP ICMP stop: the loopback destination did not time out\n";
+    } else {
+        auto start = GetTickCount64();
+        std::thread cancel([stop] { Sleep(100); SetEvent(stop); });
+        sample = p.send(silent_loopback,true,stop);
+        auto elapsed = GetTickCount64()-start;
+        cancel.join();
+        check(sample.status==Status::Local && elapsed<1500,"stop without waiting for ICMP timeout");
+        ResetEvent(stop);
+        check(p.send("127.0.0.1",true,stop).ok(),"restart while previous probe completes");
+        std::cout << "PASS ICMP stop after " << elapsed << " ms during a 3 s probe\n";
+    }
+    CloseHandle(stop);
 }
 static void threads() {
     AppConfig c;
@@ -179,9 +244,11 @@ int main() {
     WSADATA data{};
     check(WSAStartup(MAKEWORD(2,2),&data)==0,"Winsock");
     statistics();
+    recent_statistics();
     files();
     rendering();
     network();
+    stop_in_flight();
     threads();
     WSACleanup();
 }

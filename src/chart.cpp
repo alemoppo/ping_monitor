@@ -1,7 +1,8 @@
 #include "app.h"
 #include <algorithm>
 #include <cmath>
-#include <cfloat>
+#include <climits>
+#include <cstdio>
 
 ImVec4 trace_color(int idx,bool dark) {
     static const ImVec4 night[] = {{.20f,.85f,.71f,1},{.38f,.68f,1,1},{.98f,.80f,.37f,1},{.82f,.56f,1,1}};
@@ -10,7 +11,7 @@ ImVec4 trace_color(int idx,bool dark) {
 }
 static void tooltip(const Point& p, const char* name) {
     if (!ImGui::BeginTooltip()) return;
-    ImGui::Text("%s   %s",name,time_label(p.time(),true).c_str());
+    ImGui::TextUnformatted(name);
     if (p.valid) {
         ImGui::Text("Media %.2f   Mediana %.2f ms",p.mean,p.median);
         ImGui::Text("Min %d   Q1 %.2f   Q3 %.2f   Max %d",p.low,p.q1,p.q3,p.high);
@@ -109,12 +110,14 @@ void chart_render(App& app) {
         dl->AddText({left-ImGui::CalcTextSize(buf).x-10,y(ms)-7},text,buf);
         dl->AddLine({left,y(ms)},{left+w,y(ms)},grid);
     }
-    int ticks = std::max(2,int(w/128));
-    for (int i=0;i<=ticks;++i) {
-        Tick t = start+span*i/ticks;
-        auto stamp = time_label(t);
-        if (span>60000) stamp.resize(8);
-        dl->AddText({x(t)-ImGui::CalcTextSize(stamp.c_str()).x/2,top+h+12},text,stamp.c_str());
+    // Keep the origin fixed at the newest sample even while panning a paused chart.
+    const int ticks = std::max(2,int(w/110));
+    const Tick step = ((span-1)/(ticks*1000)+1)*1000;
+    const Tick offset = ((newest-end+step-1)/step)*step;
+    for (Tick t=newest-offset;t>=start;t-=step) {
+        char label[32];
+        snprintf(label,sizeof label,"%lld s",(long long)((t-newest)/1000));
+        dl->AddText({x(t)-ImGui::CalcTextSize(label).x/2,top+h+12},text,label);
         dl->AddLine({x(t),top},{x(t),top+h},grid);
     }
 

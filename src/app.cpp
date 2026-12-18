@@ -2,6 +2,7 @@
 #include "proc.h"
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 App::App(const AppConfig& config) : cfg(config) {
     cfg.validate();
@@ -120,7 +121,8 @@ void App::remove(int i) {
         rows[j] = std::move(rows[j+1]);
     }
     rows[--cfg.target_count] = std::make_unique<Row>();
-    selected = std::clamp(selected-(selected>i),0,cfg.target_count-1);
+    if (selected == i) selected = -1;
+    else if (selected > i) --selected;
     view.live();
     dirty = true;
 }
@@ -148,7 +150,7 @@ void App::set_profile() {
         cfg.targets[cfg.target_count++] = custom;
     for (auto& row : rows) row = std::make_unique<Row>();
     view.live();
-    selected = 0;
+    selected = -1;
     dirty = true;
 }
 bool App::update() {
@@ -161,7 +163,7 @@ bool App::update() {
         r.worker->take(batch);
         for (auto& result : batch) {
             auto s = result.sample;
-            r.endpoint = result.endpoint;
+            r.endpoint = std::move(result.endpoint);
             r.history.add(s,cfg.rolling_avg,cfg.max_points,false);
             const auto& st = r.history.stats;
             if (r.log.active() && !r.log.write(s,r.endpoint,st)) {

@@ -1,8 +1,6 @@
 #include "model.h"
 #include <algorithm>
 #include <cmath>
-#include <ctime>
-#include <cstdio>
 
 const char* status_name(Status s) {
     switch (s) {
@@ -15,49 +13,37 @@ const char* status_name(Status s) {
     }
 }
 
-std::string time_label(Tick t, bool date) {
-    time_t sec = t / 1000;
-    tm local{};
-    if (localtime_s(&local, &sec)) return "-";
-    char stamp[32], text[48];
-    strftime(stamp, sizeof stamp, date ? "%d/%m/%Y %H:%M:%S" : "%H:%M:%S", &local);
-    snprintf(text, sizeof text, "%s.%03d", stamp, int(t % 1000));
-    return text;
-}
-
 Tick next_deadline(Tick deadline, Tick now, int interval) {
     // Skip missed slots after a slow reply. Never issue a burst to catch up.
     return deadline + std::max<Tick>(1, (now-deadline + interval-1)/interval) * interval;
 }
 
-static double percentile(const std::vector<int>& sorted, double p) {
-    if (sorted.empty()) return 0;
-    double pos = p * (sorted.size()-1);
+static double percentile(const int* sorted, int count, double p) {
+    if (!count) return 0;
+    double pos = p * (count-1);
     size_t i = size_t(pos);
     return sorted[i] + (pos-i) * (sorted[size_t(std::ceil(pos))]-sorted[i]);
 }
 
-Point aggregate(std::vector<Sample> data) {
+static Point aggregate(const std::vector<Sample>& data) {
     Point p;
-    p.raw = std::move(data);
-    std::vector<int> values;
-    values.reserve(p.raw.size());
-    for (auto s : p.raw) {
+    p.raw = data;
+    std::array<int, MAX_GROUP> values;
+    for (auto s : data) {
         if (s.ok()) {
-            values.push_back(s.ms);
+            values[p.valid++] = s.ms;
             p.mean += s.ms;
         } else if (s.lost()) ++p.lost;
         else ++p.errors;
     }
-    p.valid = int(values.size());
     if (p.valid) {
-        std::sort(values.begin(), values.end());
+        std::sort(values.begin(), values.begin()+p.valid);
         p.mean /= p.valid;
         p.low = values.front();
-        p.high = values.back();
-        p.q1 = percentile(values, .25);
-        p.median = percentile(values, .5);
-        p.q3 = percentile(values, .75);
+        p.high = values[p.valid-1];
+        p.q1 = percentile(values.data(),p.valid,.25);
+        p.median = percentile(values.data(),p.valid,.5);
+        p.q3 = percentile(values.data(),p.valid,.75);
     }
     return p;
 }
@@ -100,31 +86,44 @@ void History::trim(int capacity) {
 }
 void History::flush(int capacity) {
     if (pending.empty()) return;
-    points.push_back(aggregate(std::move(pending)));
+    points.push_back(aggregate(pending));
     pending.clear();
     trim(capacity);
 }
 
 void History::add(Sample s, int group, int capacity, bool refresh) {
     stats.add(s);
+    group = std::clamp(group,1,MAX_GROUP);
+    pending.reserve(group);
     pending.push_back(s);
-    if (int(pending.size()) >= std::clamp(group,1,MAX_GROUP)) flush(capacity);
+    if (int(pending.size()) >= group) flush(capacity);
+
+    // Keep valid RTTs sorted as the time window slides. Repeated RTTs are
+    // separate entries, and losses and local errors don't enter the percentiles.
+    while (!recent.empty() && (recent.size() >= RECENT_LIMIT || recent.front().time <= s.time-60000)) {
+        auto expired = recent.front();
+        recent.pop_front();
+        if (expired.ok()) {
+            auto end = recent_rtt.begin()+rtt_count;
+            auto first = std::lower_bound(recent_rtt.begin(),end,expired.ms);
+            std::move(first+1,end,first);
+            --rtt_count;
+        } else if (expired.lost()) --recent_lost;
+    }
     recent.push_back(s);
-    while (recent.size() > 601 || recent.front().time <= s.time-60000) recent.pop_front();
+    if (s.ok()) {
+        auto end = recent_rtt.begin()+rtt_count;
+        auto first = std::upper_bound(recent_rtt.begin(),end,s.ms);
+        std::copy_backward(first,end,end+1);
+        *first = s.ms;
+        ++rtt_count;
+    } else if (s.lost()) ++recent_lost;
     if (refresh) update_recent();
 }
 void History::update_recent() {
-    std::vector<int> values;
-    values.reserve(recent.size());
-    int lost = 0;
-    for (auto s : recent) {
-        if (s.ok()) values.push_back(s.ms);
-        if (s.lost()) ++lost;
-    }
-    std::sort(values.begin(),values.end());
-    recent_valid = int(values.size());
-    recent_sent = recent_valid + lost;
-    recent_loss = recent_sent ? 100.0 * lost / recent_sent : 0;
-    p95 = percentile(values, .95);
-    p99 = percentile(values, .99);
+    recent_valid = rtt_count;
+    recent_sent = rtt_count + recent_lost;
+    recent_loss = recent_sent ? 100.0 * recent_lost / recent_sent : 0;
+    p95 = percentile(recent_rtt.data(),rtt_count,.95);
+    p99 = percentile(recent_rtt.data(),rtt_count,.99);
 }

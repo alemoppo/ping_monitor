@@ -1,8 +1,8 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <vector>
-#include <string>
 
 constexpr int MAX_TARGETS = 4;
 constexpr int MAX_POINTS = 512;
@@ -24,7 +24,6 @@ struct Point {
     int low = 0, high = 0, valid = 0, lost = 0, errors = 0;
     Tick time() const { return raw.back().time; }
 };
-Point aggregate(std::vector<Sample> raw);
 struct Outage { Tick begin, end; };
 struct Stats {
     int64_t valid = 0, lost = 0, errors = 0, streak = 0, interruptions = 0;
@@ -51,6 +50,10 @@ struct History {
     void update_recent();
     void flush(int capacity);
     void trim(int capacity);
+
+private:
+    static constexpr int RECENT_LIMIT = 601;
+    std::array<int, RECENT_LIMIT> recent_rtt{};
+    int rtt_count = 0, recent_lost = 0;
 };
 Tick next_deadline(Tick deadline, Tick now, int interval);
-std::string time_label(Tick t, bool date = false);

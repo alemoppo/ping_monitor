@@ -3,6 +3,8 @@ PING MONITOR
 
 Desktop per Windows x64, C++17 con SDL2, Dear ImGui e OpenGL 3.
 La versione principale si trova in src/. ping.py è il prototipo Python originale.
+Il programma usa il DPI del monitor corrente. Spostando la finestra tra schermi
+con ridimensionamenti diversi, ridisegna font e spaziatura alla scala corretta.
 
 AVVIO E DISTRIBUZIONE
 ---------------------
@@ -10,6 +12,11 @@ Apri bin/ping_monitor.exe. Per distribuire la build MinGW di questo progetto
 copia l'eseguibile e bin/SDL2.dll nella stessa cartella. I runtime GCC, C++
 e pthread sono collegati staticamente. Le dipendenze di sistema di Windows e
 un driver OpenGL compatibile restano necessari.
+
+    mingw32-make -j4 package
+
+Crea build/ping_monitor-win64.zip con l'eseguibile, SDL2.dll e le licenze.
+Estrai lo ZIP prima di avviare l'applicazione. Il target usa tar.exe di Windows.
 
 Le impostazioni in ping_monitor.ini e la directory sessions/ sono relative
 alla cartella di lavoro del processo. Se avvii il programma da un collegamento,
@@ -27,16 +34,18 @@ In PowerShell con il toolchain MinGW-w64 di MSYS2 installato, ad esempio
 
 Sono necessari g++ e mingw32-make per Windows. Le librerie sono incluse in
 vendor/ (SDL2 2.32.10 e Dear ImGui). Il Makefile usa cmd.exe per le ricette.
-I sorgenti storici .c vengono compilati esplicitamente come C++17.
+I sorgenti dell'applicazione sono compilati come C++17.
 Le ricompilazioni sono incrementali. mingw32-make clean elimina gli oggetti
-e gli eseguibili generati. Mantiene impostazioni, DLL e sessioni.
+gli eseguibili e lo ZIP generati. Mantiene impostazioni, DLL e sessioni.
 
     mingw32-make -j4 test
     mingw32-make -j4 smoke
 
 Il primo comando esegue test numerici, di persistenza, grafica ImGui senza
 finestra, stop e rimozione durante il monitoraggio. Richiede il loopback
-IPv4 e IPv6 e ping.exe italiano o inglese. Non vengono inviati ping esterni.
+IPv4 e IPv6 e ping.exe italiano o inglese. Il test di Stop durante un timeout
+si esegue se l'indirizzo di prova è instradato al loopback e non risponde.
+Non vengono inviati ping esterni.
 Il secondo apre temporaneamente una finestra di test, misura CPU di processo
 in percentuale di un core e working set, minimizza, ripristina e si chiude.
 Usa solo 127.0.0.1 e ::1, senza caricare le preferenze personali. Scrive una
@@ -50,21 +59,26 @@ USO
   e sostituisce lo storico della riga. Ferma la riga per modificare l'indirizzo.
 - ICMP attivo usa le API Windows per IPv4 e IPv6. Con un hostname il DNS viene
   aggiornato ogni minuto, con preferenza IPv4 e nuovo tentativo dopo 5 s in
-  caso di errore. Disattiva ICMP per usare ping.exe sullo stesso IP risolto.
-  L'output italiano e inglese è supportato. Le risposte sotto 1 ms valgono 0.
+  caso di errore. Se l'API nativa non è disponibile o non è accessibile,
+  il programma prova ping.exe sullo stesso IP risolto. Disattiva ICMP per
+  forzare questa modalità. L'output italiano e inglese è supportato.
+  Le risposte sotto 1 ms valgono 0.
 - Inserendo un nome di processo, ad esempio programma.exe, Go sostituisce
   il nome con gli IP remoti delle connessioni TCP IPv4 stabilite e aggiunge
   le righe libere necessarie. È una fotografia al momento dell'avvio.
   La tabella UDP di Windows riporta solo endpoint locali. Per una destinazione
   esclusivamente UDP inserisci l'IP remoto direttamente. La misura resta ICMP.
-- Stop richiede l'arresto senza attendere nel thread grafico. La riga in arresto
-  si libera al termine della chiamata in corso. L'attesa tra ping è interrompibile.
+- Stop interrompe l'attesa tra i ping e scarta un eventuale ping ICMP ancora
+  in corso. Windows può completare la richiesta in background. Se nel frattempo
+  è in corso una risoluzione DNS, la riga si libera quando questa termina.
   Reset riparte da zero e, se registri, apre un nuovo file. X rimuove la riga.
 - Il profilo Diagnostica sostituisce le righe dopo conferma. Include il gateway
   IPv4 della rotta verso 8.8.8.8, Google DNS, Cloudflare e l'ultima destinazione
   configurata se diversa. Se il gateway non è disponibile il profilo resta intatto.
-- Seleziona T1, T2, T3 o T4 per leggere le statistiche dettagliate della riga,
+- Clicca T1, T2, T3 o T4 per leggere le statistiche dettagliate della riga,
   il registro delle ultime 64 interruzioni o scegliere la traccia per il CSV.
+  Clicca nuovamente la traccia selezionata per nascondere i dettagli e lasciare
+  più spazio al grafico. I pulsanti CSV richiedono una traccia selezionata.
   La spunta colorata controlla la visibilità. La raccolta rimane attiva.
 
 GRAFICO E STATISTICHE
@@ -75,7 +89,9 @@ gruppo corrente. Ogni traccia conserva da 5 a 512 punti indipendenti in RAM.
 Riducendo il limite si conservano i più recenti. I campioni grezzi sono tenuti
 solo per lo storico corrente, il gruppo aperto e la finestra statistica recente.
 
-L'asse X usa il momento di completamento al millisecondo. L'orologio monotono
+L'asse X mostra i secondi rispetto al punto più recente (0 s). Il registro
+indica i secondi trascorsi dal primo campione. Data e ora restano nei dati
+di sessione per il calcolo degli intervalli e per i CSV. L'orologio monotono
 regola la cadenza di invio. Se una risposta è lenta o scade il timeout di 3 s,
 si saltano le scadenze superate senza sovrapporre ping sullo stesso target.
 La finestra temporale in secondi e il massimo Y in millisecondi accettano 0
